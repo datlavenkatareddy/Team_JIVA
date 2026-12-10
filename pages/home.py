@@ -290,8 +290,7 @@ def render_home():
             key="hero_ask"
         ):
             st.query_params["page"] = "ask"
-            st.session_state["current_page"] = "Home"
-            st.session_state["scroll_to_ask_jiva"] = True
+            st.session_state["current_page"] = "Ask JIVA"
             st.rerun()
 
     st.html("<div style='height:3rem;'></div>")
@@ -351,13 +350,13 @@ def render_home():
             </div>
 
             <div class="sarvam-card-desc">
-                Analyze respiratory and cardiopulmonary recordings
-                using waveform, spectrogram and audio-language
-                intelligence.
+                Analyze breathing, lung auscultation, and cough
+                recordings using local AST &amp; ICBHI 2017 neural
+                models plus STFT spectrograms.
             </div>
 
             <div class="sarvam-support-line">
-                Respiratory audio · Signal analysis · StethoLM
+                Respiratory audio · AST &amp; ICBHI · Offline Ready
             </div>
         </div>
         """)
@@ -381,13 +380,13 @@ def render_home():
             </div>
 
             <div class="sarvam-card-desc">
-                Review chest X-ray images through a dedicated
-                medical-imaging workflow prepared for
-                deep-learning integration.
+                Screen chest radiographs locally with cached
+                ConvNeXt-V2 neural inference and optional hosted
+                MedGemma 2 E4B endpoint support.
             </div>
 
             <div class="sarvam-support-line">
-                Chest imaging · Visual analysis · Explainability
+                Chest imaging · ConvNeXt-V2 · Offline Ready
             </div>
         </div>
         """)
@@ -524,7 +523,33 @@ def render_home():
         </div>
         """)
 
-    st.html("<div style='height:4rem;'></div>")
+    st.html("<div style='height:2.5rem;'></div>")
+
+    # SYSTEM & MODEL READINESS DASHBOARD
+    with st.expander("System, Offline Cache & Recent Session Readiness", expanded=False):
+        from utils.helpers import check_connectivity
+        from utils.model_manager import download_all_local_models, get_all_model_statuses
+
+        online_now = check_connectivity()
+        st.caption(
+            f"Connectivity: **{'Online' if online_now else 'Offline (Local Cache Mode)'}** · "
+            "Server-side local cache enables offline neural inference without an HF token."
+        )
+        model_rows = get_all_model_statuses()
+        m_cols = st.columns(3, gap="small")
+        for idx, m_info in enumerate(model_rows):
+            with m_cols[idx % 3]:
+                icon = "✅" if m_info["status"] in ("ready", "ready_hosted") else ("🌐" if "hosted" in str(m_info["status"]) else "⚠️")
+                st.markdown(f"**{icon} {m_info['modality']}**\n\n{m_info['display_name']}\n\n`{m_info['status_label']}`")
+
+        missing_local = [m for m in model_rows if m["status"] == "missing"]
+        if missing_local and online_now:
+            if st.button("Download Missing Local Models for Offline Use", key="home_dl_missing_models"):
+                with st.spinner("Downloading local X-ray & respiratory audio models into .model_cache..."):
+                    download_all_local_models()
+                st.rerun()
+
+    st.html("<div style='height:1.5rem;'></div>")
 
     # SEE BEYOND A SINGLE SIGNAL
 
@@ -641,4 +666,4 @@ def render_home():
     </div>
     """)
 
-    render_chatbot()
+    render_chatbot(key_prefix="home", scroll_on_submit=True)

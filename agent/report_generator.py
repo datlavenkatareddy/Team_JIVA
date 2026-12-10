@@ -8,6 +8,7 @@ Generates multi-format diagnostic screening reports from a unified AggregatedRes
 Preserves original findings, disclaimers, and never invents missing data.
 """
 
+import html
 import io
 import json
 
@@ -36,6 +37,13 @@ from agent.schemas import AggregatedResult, ModuleStatus
 class ReportGenerator:
     """Multi-format consolidated report generator for JIVA."""
 
+    @staticmethod
+    def _esc(val: object) -> str:
+        """Escapes XML/HTML special characters for ReportLab Paragraph and HTML safety."""
+        if val is None:
+            return "N/A"
+        return html.escape(str(val), quote=False)
+
     # -------------------------------------------------------------
     # 1. JSON EXPORT
     # -------------------------------------------------------------
@@ -54,8 +62,8 @@ class ReportGenerator:
             status_bg = "#ECFDF5" if mod.status == ModuleStatus.SUCCESS else "#FEF2F2"
 
             data_rows = "".join(
-                f"<tr><td style='padding:6px 12px; font-weight:600; color:#374151; width:35%;'>{k}</td>"
-                f"<td style='padding:6px 12px; color:#4B5563;'>{v}</td></tr>"
+                f"<tr><td style='padding:6px 12px; font-weight:600; color:#374151; width:35%;'>{self._esc(k)}</td>"
+                f"<td style='padding:6px 12px; color:#4B5563;'>{self._esc(v)}</td></tr>"
                 for k, v in mod.data.items()
                 if k not in ["all_biomarkers", "rppg_signal", "raw_rppg", "time_axis", "psd_freqs", "psd_power"]
             )
@@ -63,20 +71,20 @@ class ReportGenerator:
             modules_html.append(f"""
             <div style="background:#FFFFFF; border:1px solid #E5E7EB; border-radius:12px; padding:18px; margin-bottom:18px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; border-bottom:1px solid #F3F4F6; padding-bottom:10px;">
-                    <h3 style="margin:0; font-size:1.15rem; color:#1F2937; text-transform:uppercase; letter-spacing:0.04em;">{name} Analysis</h3>
+                    <h3 style="margin:0; font-size:1.15rem; color:#1F2937; text-transform:uppercase; letter-spacing:0.04em;">{self._esc(name)} Analysis</h3>
                     <span style="background:{status_bg}; color:{status_color}; font-weight:700; font-size:0.8rem; padding:4px 10px; border-radius:9999px;">
                         {mod.status.value.upper()}
                     </span>
                 </div>
-                <p style="color:#4B5563; font-size:0.92rem; line-height:1.5; margin-bottom:12px;"><b>Summary:</b> {mod.summary or 'No summary recorded.'}</p>
+                <p style="color:#4B5563; font-size:0.92rem; line-height:1.5; margin-bottom:12px;"><b>Summary:</b> {self._esc(mod.summary or 'No summary recorded.')}</p>
                 {f"<table style='width:100%; border-collapse:collapse; font-size:0.88rem; background:#F9FAFB; border-radius:8px;'>{data_rows}</table>" if data_rows else ""}
-                {f"<p style='color:#DC2626; font-size:0.88rem; margin-top:8px;'><b>Error details:</b> {mod.error}</p>" if mod.error else ""}
+                {f"<p style='color:#DC2626; font-size:0.88rem; margin-top:8px;'><b>Error details:</b> {self._esc(mod.error)}</p>" if mod.error else ""}
             </div>
             """)
 
-        correlations_html = "".join(f"<li style='margin-bottom:6px;'>{c}</li>" for c in result.cross_modal_correlations)
-        discrepancies_html = "".join(f"<li style='margin-bottom:6px;'>{d}</li>" for d in result.discrepancies)
-        actions_html = "".join(f"<li style='margin-bottom:6px;'>{a}</li>" for a in result.recommended_actions)
+        correlations_html = "".join(f"<li style='margin-bottom:6px;'>{self._esc(c)}</li>" for c in result.cross_modal_correlations)
+        discrepancies_html = "".join(f"<li style='margin-bottom:6px;'>{self._esc(d)}</li>" for d in result.discrepancies)
+        actions_html = "".join(f"<li style='margin-bottom:6px;'>{self._esc(a)}</li>" for a in result.recommended_actions)
 
         # Mode banner & provenance styling
         is_demo = getattr(result, "evaluation_mode", "USER") == "DEMO"
@@ -100,10 +108,10 @@ class ReportGenerator:
         # Files evaluated table
         files_evaluated = getattr(result, "files_evaluated", [])
         files_rows = "".join(
-            f"<tr><td style='padding:6px 10px; font-weight:600;'>{f.get('filename')}</td>"
-            f"<td style='padding:6px 10px; text-transform:uppercase;'>{f.get('modality')}</td>"
-            f"<td style='padding:6px 10px;'>{f.get('source_type')}</td>"
-            f"<td style='padding:6px 10px; font-weight:700;'>{f.get('status').upper()}</td></tr>"
+            f"<tr><td style='padding:6px 10px; font-weight:600;'>{self._esc(f.get('filename'))}</td>"
+            f"<td style='padding:6px 10px; text-transform:uppercase;'>{self._esc(f.get('modality'))}</td>"
+            f"<td style='padding:6px 10px;'>{self._esc(f.get('source_type'))}</td>"
+            f"<td style='padding:6px 10px; font-weight:700;'>{self._esc(str(f.get('status', '')).upper())}</td></tr>"
             for f in files_evaluated
         )
 
@@ -153,10 +161,10 @@ class ReportGenerator:
 
     <div class="card">
         <h2>Overall Analysis Summary</h2>
-        <p style="white-space:pre-line; color:#374151;">{result.overall_summary}</p>
+        <p style="white-space:pre-line; color:#374151;">{self._esc(result.overall_summary)}</p>
         <div style="background:#EDF1FF; border-left:4px solid #4B63E6; padding:12px 16px; border-radius:8px; margin-top:14px;">
             <b style="color:#1E3A8A;">Clinical Screening Impression:</b><br>
-            <span style="color:#1E3A8A;">{result.clinical_impression}</span>
+            <span style="color:#1E3A8A;">{self._esc(result.clinical_impression)}</span>
         </div>
     </div>
 
@@ -453,10 +461,10 @@ class ReportGenerator:
             ]
             for f in files_evaluated:
                 file_rows.append([
-                    Paragraph(str(f.get("filename", "")), td_style),
-                    Paragraph(str(f.get("modality", "")).upper(), td_style),
-                    Paragraph(str(f.get("source_type", "")), td_style),
-                    Paragraph(str(f.get("status", "")).upper(), td_style)
+                    Paragraph(self._esc(f.get("filename", "")), td_style),
+                    Paragraph(self._esc(str(f.get("modality", "")).upper()), td_style),
+                    Paragraph(self._esc(f.get("source_type", "")), td_style),
+                    Paragraph(self._esc(str(f.get("status", "")).upper()), td_style)
                 ])
             file_table = Table(file_rows, colWidths=[160, 100, 160, 120])
             file_table.setStyle(TableStyle([
@@ -472,8 +480,8 @@ class ReportGenerator:
 
         # 2. Executive Summary Table
         story.append(Paragraph("2. Executive Summary & Clinical Impression", h2_style))
-        summary_p = Paragraph(result.overall_summary.replace("\n", "<br/>"), body_style)
-        impression_p = Paragraph(f"<b>Clinical Impression:</b> {result.clinical_impression}", body_style)
+        summary_p = Paragraph(self._esc(result.overall_summary).replace("\n", "<br/>"), body_style)
+        impression_p = Paragraph(f"<b>Clinical Impression:</b> {self._esc(result.clinical_impression)}", body_style)
 
         sum_table = Table([[summary_p], [impression_p]], colWidths=[540])
         sum_table.setStyle(TableStyle([
@@ -492,9 +500,9 @@ class ReportGenerator:
             story.append(Paragraph("3. Cross-Modality Observations", h2_style))
             obs_rows = []
             for c in result.cross_modal_correlations:
-                obs_rows.append([Paragraph(f"&bull; <b>[CONGRUENCE]</b> {c}", body_style)])
+                obs_rows.append([Paragraph(f"&bull; <b>[CONGRUENCE]</b> {self._esc(c)}", body_style)])
             for d in result.discrepancies:
-                obs_rows.append([Paragraph(f"&bull; <b>[DISCREPANCY]</b> {d}", body_style)])
+                obs_rows.append([Paragraph(f"&bull; <b>[DISCREPANCY]</b> {self._esc(d)}", body_style)])
             if obs_rows:
                 obs_table = Table(obs_rows, colWidths=[540])
                 obs_table.setStyle(TableStyle([
@@ -527,10 +535,22 @@ class ReportGenerator:
                 conf_metrics = f"{d.get('confidence_pct', 0)}% (27 VOCs)"
             elif name == "audio" and mod.status == ModuleStatus.SUCCESS:
                 core_finding = f"{d.get('sound_type', 'N/A')}"
-                conf_metrics = f"Heuristic Score: {d.get('confidence_pct', 0)}% (Experimental Heuristic)"
+                is_ai = bool(d.get("is_validated_clinical_model", False))
+                src = d.get("inference_source", "fallback_heuristic")
+                mid = d.get("model_id", "")
+                if is_ai:
+                    conf_metrics = f"Model Probability: {d.get('confidence_pct', 0)}% ({mid}, {src})"
+                else:
+                    conf_metrics = f"Heuristic Score: {d.get('confidence_pct', 0)}% (Experimental Heuristic)"
             elif name == "xray" and mod.status == ModuleStatus.SUCCESS:
                 core_finding = f"{d.get('primary_finding', 'N/A')}"
-                conf_metrics = f"{d.get('risk_assessment', 'N/A')} ({d.get('confidence_pct', 0)}%)"
+                is_ai = bool(d.get("is_validated_clinical_model", False))
+                src = d.get("inference_source", "fallback_heuristic")
+                mid = d.get("model_id", "")
+                if is_ai:
+                    conf_metrics = f"{d.get('risk_assessment', 'N/A')} ({d.get('confidence_pct', 0)}% · {mid}, {src})"
+                else:
+                    conf_metrics = f"{d.get('risk_assessment', 'N/A')} ({d.get('confidence_pct', 0)}% heuristic)"
             elif name == "video" and mod.status == ModuleStatus.SUCCESS:
                 core_finding = f"Heart Rate: {d.get('heart_rate', 0)} BPM ({d.get('status_classification')})"
                 conf_metrics = f"Quality: {d.get('signal_quality')} (SNR: {d.get('snr_db')} dB)"
@@ -538,10 +558,10 @@ class ReportGenerator:
                 core_finding = mod.error or "Module failed or unexecuted"
 
             mod_table_data.append([
-                Paragraph(name.upper(), td_style),
-                Paragraph(st_text, td_style),
-                Paragraph(core_finding, td_style),
-                Paragraph(conf_metrics, td_style)
+                Paragraph(self._esc(name.upper()), td_style),
+                Paragraph(self._esc(st_text), td_style),
+                Paragraph(self._esc(core_finding), td_style),
+                Paragraph(self._esc(conf_metrics), td_style)
             ])
 
         coverage_table = Table(mod_table_data, colWidths=[80, 70, 240, 150])
@@ -558,7 +578,7 @@ class ReportGenerator:
         # 5. Recommended Actions
         if result.recommended_actions:
             story.append(Paragraph("5. Recommended Follow-up Actions", h2_style))
-            action_rows = [[Paragraph(f"&bull; {a}", body_style)] for a in result.recommended_actions]
+            action_rows = [[Paragraph(f"&bull; {self._esc(a)}", body_style)] for a in result.recommended_actions]
             act_table = Table(action_rows, colWidths=[540])
             act_table.setStyle(TableStyle([
                 ("TOPPADDING", (0, 0), (-1, -1), 3),
@@ -570,7 +590,7 @@ class ReportGenerator:
         # 6. Disclaimer Block
         story.append(Spacer(1, 10))
         story.append(HRFlowable(width="100%", thickness=0.8, color=colors.HexColor("#E2E8F0"), spaceBefore=2, spaceAfter=4))
-        story.append(Paragraph(f"<b>Disclaimer:</b> {result.disclaimer}", disclaimer_style))
+        story.append(Paragraph(f"<b>Disclaimer:</b> {self._esc(result.disclaimer)}", disclaimer_style))
 
         doc.build(story)
         buf.seek(0)

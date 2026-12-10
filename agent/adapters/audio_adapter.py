@@ -10,11 +10,11 @@ from typing import Dict, Any, Optional
 
 from agent.schemas import ValidatedInput, ModuleOutput, ModuleStatus, InputModality
 from agent.adapters.base_adapter import BaseModuleAdapter
-from pages.audio_analysis import run_audio_analysis
+from pages.audio_analysis import load_stetholm_model, run_audio_analysis
 
 
 class AudioAdapter(BaseModuleAdapter):
-    """Adapter for Cardiopulmonary Auscultation Audio Analysis via Signal-Processing Heuristics."""
+    """Adapter for Respiratory & Cardiopulmonary Auscultation Audio Analysis via AST / ICBHI Neural Inference."""
 
     @property
     def name(self) -> str:
@@ -25,7 +25,7 @@ class AudioAdapter(BaseModuleAdapter):
         return InputModality.AUDIO
 
     def is_available(self) -> bool:
-        """Cardiopulmonary audio engine uses acoustic signal-processing heuristics (RMS energy / frequency rules)."""
+        """Respiratory audio engine uses local AST + ICBHI neural inference when cached, with DSP fallback."""
         return True
 
     def execute(self, validated_input: ValidatedInput, context: Optional[Dict[str, Any]] = None) -> ModuleOutput:
@@ -48,15 +48,10 @@ class AudioAdapter(BaseModuleAdapter):
                     execution_time_sec=time.time() - start_time
                 )
 
-            # 2. Fallback model configuration for robust environment execution
-            model_dict = {
-                "processor": None,
-                "model": None,
-                "mode": "acoustic_analysis",
-                "available": True
-            }
+            # 2. Load local cached AST + ICBHI models (no internet/token needed once cached)
+            model_dict = load_stetholm_model()
 
-            prompt_text = "Identify clinically relevant abnormalities in this cardiopulmonary recording."
+            prompt_text = "Analyze this respiratory audio recording for breathing, lung sounds (wheeze/crackle), or cough patterns."
 
             # 3. Execute analysis
             findings = run_audio_analysis(
@@ -68,6 +63,9 @@ class AudioAdapter(BaseModuleAdapter):
 
             diag = findings.get("diagnostic_classification", {})
             acoustic = findings.get("acoustic_features", {})
+            is_real_ai = bool(findings.get("is_validated_clinical_model", False))
+            model_id = str(findings.get("model_id", "none"))
+            inference_source = str(findings.get("inference_source", "fallback_heuristic"))
 
             sound_type = diag.get("sound_type", "Unknown")
             anomaly = diag.get("anomaly_status", "Not evaluated")
@@ -76,44 +74,41 @@ class AudioAdapter(BaseModuleAdapter):
             source_filename = Path(validated_input.source_name).name
 
             summary = (
-                f"Cardiopulmonary audio processed via experimental acoustic signal heuristics "
-                f"(RMS energy: {acoustic.get('rms_value', 0.0):.1f}, Freq est: {acoustic.get('frequency_estimate_hz', 0.0):.1f} Hz). "
-                f"Acoustic feature pattern: {sound_type} (Heuristic score: {confidence * 100:.1f}%, unvalidated metric). "
-                f"Requires professional clinical auscultation by a physician."
+                f"Respiratory audio ({model_id}, {inference_source}; "
+                f"RMS={acoustic.get('relative_rms_amplitude', 0.0):.1f}, Peak={acoustic.get('estimated_frequency_hz', 0.0):.1f} Hz): "
+                f"{sound_type} ({confidence * 100:.1f}% {'probability' if is_real_ai else 'heuristic score'})."
             )
 
             data = {
                 "sound_type": sound_type,
+                "audio_category": findings.get("audio_category", "Respiratory Audio"),
                 "anomaly_status": anomaly,
                 "confidence_score": confidence,
                 "confidence_pct": round(confidence * 100, 2),
-                "heuristic_score": confidence,
-                "score_type": "Experimental Acoustic Heuristic Metric (Non-Probabilistic)",
-                "is_clinical_confidence": False,
+                "icbhi_probabilities": findings.get("icbhi_probabilities", {}),
+                "audioset_respiratory_scores": findings.get("audioset_respiratory_scores", {}),
+                "score_type": "Model Probability" if is_real_ai else "Experimental Acoustic Heuristic Metric (Non-Probabilistic)",
+                "is_clinical_confidence": is_real_ai,
+                "is_validated_clinical_model": is_real_ai,
+                "model_id": model_id,
+                "inference_source": inference_source,
+                "limitations": findings.get("limitations", ""),
                 "severity_level": severity,
                 "acoustic_features": acoustic,
-                "clinical_impression": (
-                    "Experimental acoustic signal processing detected energy and frequency patterns. "
-                    "Findings require clinical auscultation by a qualified physician."
-                ),
-                "recommended_action": (
-                    "Experimental acoustic heuristic only. Formal clinical auscultation by a qualified "
-                    "physician is required; heuristic acoustic metrics do not support diagnostic orders, "
-                    "treatment, or spirometry."
-                ),
+                "clinical_impression": findings.get("clinical_impression", ""),
+                "recommended_action": findings.get("recommended_action", ""),
                 "audio_file": source_filename,
-                "analysis_method": "signal_processing_heuristics"
+                "analysis_method": inference_source,
             }
 
             metadata = {
                 "source_file": source_filename,
                 "duration_seconds": acoustic.get("estimated_duration_sec", 0.0),
-                "modality": "Cardiopulmonary Audio (Signal-Processing Heuristics)",
-                "analysis_method": (
-                    "Acoustic signal processing heuristics (RMS energy and frequency estimation rules; "
-                    "non-deep-learning, unvalidated)"
-                ),
-                "is_validated_clinical_model": False
+                "modality": "Respiratory Audio",
+                "model_id": model_id,
+                "inference_source": inference_source,
+                "analysis_method": findings.get("analysis_mode", inference_source),
+                "is_validated_clinical_model": is_real_ai,
             }
 
             return ModuleOutput(

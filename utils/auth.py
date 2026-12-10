@@ -1,12 +1,14 @@
 import hashlib
 import hmac
+import os
+import re
 import secrets
 import sqlite3
 from pathlib import Path
 import streamlit as st
 
 
-DB_PATH = Path("data") / "users.db"
+DB_PATH = Path(__file__).resolve().parent.parent / "data" / "users.db"
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -66,9 +68,9 @@ def create_user(username: str, email: str, password: str) -> tuple[bool, str | N
         return False, "Username is required."
     if len(username) < 3:
         return False, "Username must be at least 3 characters long."
-    if not email or "@" not in email or "." not in email:
+    if not email or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
         return False, "Please enter a valid email address."
-    if not password:
+    if not password or not password.strip():
         return False, "Password is required."
     if len(password) < 4:
         return False, "Password must be at least 4 characters long."
@@ -192,7 +194,43 @@ def login_user(username: str) -> None:
 
 
 def logout() -> None:
-    """Clears authentication state, resets navigation, and reruns."""
+    """Clears authentication and all user screening session state, resets navigation, and reruns."""
+    recorded_path = st.session_state.get("recorded_video_path")
+    if recorded_path and os.path.exists(recorded_path):
+        try:
+            os.remove(recorded_path)
+        except OSError:
+            pass
+
+    session_keys_to_clear = [
+        "agent_inputs",
+        "demo_inputs",
+        "agent_result",
+        "user_prompt",
+        "evaluation_mode",
+        "latest_voc_result",
+        "last_voc_prediction",
+        "_last_voc_csv_name",
+        "cardio_audio_findings",
+        "cardio_audio_samples",
+        "cardio_audio_sr",
+        "xray_analysis_findings",
+        "xray_pil_image",
+        "vital_signs_findings",
+        "pdf_voc_bytes",
+        "pdf_audio_bytes",
+        "pdf_xray_bytes",
+        "pdf_vital_signs_bytes",
+        "jiva_chat_messages",
+        "last_processed_audio_hash",
+        "recorded_video_path",
+        "camera_recording_active",
+        "auto_analyze_triggered",
+        "scroll_to_ask_jiva",
+    ]
+    for key in session_keys_to_clear:
+        st.session_state.pop(key, None)
+
     st.session_state["authenticated"] = False
     st.session_state["auth_user"] = None
     st.session_state["login_error"] = None

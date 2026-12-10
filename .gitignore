@@ -8,11 +8,13 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Environment
+# Environment & Hugging Face local model caches
 .env
 .venv/
 venv/
 ENV/
+.model_cache/
+*.safetensors
 
 # Scratch & temporary verification files
 scratch/

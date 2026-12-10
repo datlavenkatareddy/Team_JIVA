@@ -11,13 +11,14 @@ OUT_OF_SCOPE_RESPONSE = (
 
 PROJECT_KNOWLEDGE_BASE = """
 === JIVA SYSTEM OVERVIEW ===
-JIVA is an AI-assisted multimodal lung health screening and analysis platform.
-It integrates three complementary diagnostic modalities into one unified clinical intelligence interface:
-1. Exhaled Breath Volatile Organic Compound (VOC) Biomarker Analysis
-2. Cardiopulmonary Acoustic Audio Analysis (StethoLM)
-3. Chest Radiograph / X-ray Inspection Analysis
-4. Model Performance Benchmarks and Explainable AI (SHAP / XAI)
-5. Downloadable In-Memory PDF Diagnostic Reports
+JIVA is an AI-assisted multimodal lung health screening and analysis research platform.
+It integrates four complementary screening modalities plus an autonomous coordination agent:
+1. Exhaled Breath Volatile Organic Compound (VOC) Biomarker Analysis (Bagging Classifier + MLP Regressor + SHAP)
+2. Respiratory Audio Analysis (Local cached MIT/ast-finetuned-audioset-10-10-0.4593 + fabiocat/icbhi_classification AST classifiers for breathing, wheeze/crackle, and cough screening + STFT/Waveform DSP)
+3. Chest Radiograph / X-ray Screening Analysis (Local cached kiselyovd/chest-xray-classifier ConvNeXt-V2-Tiny 106 MB classifier + optional dedicated google/medgemma-2-E4B-it endpoint)
+4. Facial Video rPPG Vital Signs (Haar Face ROI detection + PhysFormer Spatio-Temporal Vision Transformer + Welch PSD heart-rate and SNR estimation)
+5. JIVA Intelligent Agent (Laya System 1 typed decision router + strict Python validation gate + fault-tolerant orchestrator + consolidated PDF/DOCX/HTML/JSON reports)
+6. Ask JIVA conversational assistant (domain-restricted, multi-lingual online HF Router LLM / offline curated KB & voice interface)
 
 Navigation & Modules:
 - Home: Central dashboard overview, multimodal vision, quick navigation, and Ask JIVA conversational interface.
@@ -218,7 +219,7 @@ def get_knowledge_response(query: str, recent_history: list = None, lang_code: s
     
     # VOC Analysis check
     is_voc = bool(
-        any(k in q for k in ["voc", "breath", "biomarker", "compound", "aldehyde", "acetone", "formaldehyde", "ch2o", "c2h4o", "c3h6o", "measurement"])
+        any(k in q for k in ["voc", "breath", "biomarker", "compound", "aldehyde", "acetone", "formaldehyde", "ch2o", "c2h4o", "c3h6o", "measurement", "cancer prediction", "benign", "control"])
         or "voc analysis and breath biomarker measurements" in q
     )
     
@@ -252,9 +253,24 @@ def get_knowledge_response(query: str, recent_history: list = None, lang_code: s
         any(k in q for k in ["diagnose", "diagnostic", "limitation", "disclaimer", "prescribe", "cure", "medicine"])
     )
     
+    # Video rPPG / PhysFormer check
+    is_video_rppg = bool(
+        any(k in q for k in ["rppg", "physformer", "video", "vital", "heart rate", "bpm", "snr", "photoplethysmography", "webcam", "camera", "hemodynamic"])
+    )
+
+    # JIVA Agent & Laya orchestration check
+    is_agent = bool(
+        any(k in q for k in ["agent", "orchestrat", "laya", "router", "routing", "adapter", "multimodal", "modality", "four", "provenance"])
+    )
+
+    # Failure / error recovery / offline mode check
+    is_failure_or_offline = bool(
+        any(k in q for k in ["fail", "error", "unavailable", "corrupt", "missing", "offline", "online", "connectivity", "login", "auth"])
+    )
+
     # Active patient result check
     is_active_result = bool(
-        any(k in q for k in ["my result", "this result", "current result", "explain my result"])
+        any(k in q for k in ["my result", "this result", "current result", "explain my result", "screening result"])
     )
 
     # 2. Return Grounded Multi-Lingual Answer
@@ -362,15 +378,13 @@ def get_knowledge_response(query: str, recent_history: list = None, lang_code: s
         else:
             return (
                 "### JIVA — Purpose & System Overview\n\n"
-                "**JIVA (Multimodal Intelligence for Lung Health Analysis)** is an integrated clinical intelligence platform designed for non-invasive, early detection and risk stratification of pulmonary diseases, particularly lung neoplasms.\n\n"
-                "**What JIVA is Used For:**\n"
-                "1. **Exhaled Breath VOC Biomarker Screening**: Evaluates concentrations of 27 volatile organic compounds (aldehydes, ketones, organic acids) from patient breath samples to detect abnormal cellular metabolic signatures.\n"
-                "2. **Cardiopulmonary Acoustic Auscultation**: Processes digital stethoscope audio recordings via StethoLM to automatically detect adventitious respiratory sounds (wheezes, fine inspiratory crackles).\n"
-                "3. **Chest Radiograph (X-ray) Inspection**: Performs structured radiological reviews of chest images for focal opacities, consolidations, and costophrenic angle integrity.\n"
-                "4. **Benchmarked Machine Learning**: Utilizes a clinically validated Bagging Ensemble classifier achieving **80.2% accuracy** and **90.6% cancer recall** to minimize false negatives.\n"
-                "5. **Explainable AI (SHAP)**: Provides clinicians with transparent feature attributions explaining which specific biomarkers drove each classification.\n"
-                "6. **Instant Diagnostic PDF Reports**: Generates in-memory diagnostic summaries for patient documentation.\n\n"
-                "*Clinical Safety Note: JIVA is an AI-assisted diagnostic screening and educational tool. It is not a standalone diagnostic device and must be corroborated by a licensed physician.*"
+                "**JIVA (Multimodal Intelligence for Lung Health Analysis)** is a research prototype integrating **four screening modalities** and an autonomous **JIVA Intelligent Agent**:\n\n"
+                "1. **Breath VOC Biomarkers**: Evaluates 27 exhaled volatile organic compounds using a trained Bagging Ensemble classifier (Control / Benign / Cancer, 80.2% accuracy, 90.6% cancer recall), an MLP regressor for CH2O, and SHAP explainability.\n"
+                "2. **Cardiopulmonary Audio**: Generates acoustic waveforms and STFT spectrograms alongside experimental DSP signal-processing heuristics (non-diagnostic fallback when MedGemma is not configured).\n"
+                "3. **Chest X-ray Inspection**: Displays radiograph previews, image metadata, pixel-intensity metrics, and triage inspection rules (prepared for future deep-learning/Grad-CAM integration).\n"
+                "4. **Facial Video rPPG (PhysFormer)**: Uses OpenCV face ROI tracking and the Spatio-Temporal ViT PhysFormer model with Butterworth filtering and Welch PSD to estimate resting heart rate (BPM) and SNR.\n"
+                "5. **JIVA Intelligent Agent (Laya)**: Evaluates uploaded modalities with Laya System 1 typed routing, enforces strict Python input validation, executes fault-tolerant adapters, and exports consolidated PDF/DOCX/HTML/JSON reports.\n\n"
+                "*Clinical Safety Note: JIVA is strictly a research and screening support prototype — not a certified medical device or standalone diagnostic tool.*"
             )
 
     # VOC ANALYSIS & BIOMARKER MEASUREMENTS
@@ -438,16 +452,12 @@ def get_knowledge_response(query: str, recent_history: list = None, lang_code: s
             )
         else:
             return (
-                "### Cardiopulmonary Audio Analysis & StethoLM\n\n"
-                "The Cardiopulmonary Audio Analysis module processes acoustic auscultation recordings (.wav, .mp3) to inspect lung sounds:\n"
-                "- **Acoustic Waveform**: Displays time-domain amplitude variations and sound dynamics.\n"
-                "- **Frequency Spectrogram**: Short-Time Fourier Transform (STFT) mapping spectral energy across frequencies.\n"
-                "- **StethoLM Reasoning**: Instruction-tuned acoustic reasoning architecture evaluating adventitious respiratory patterns:\n"
-                "  - *Wheeze*: Continuous, high-pitched musical sounds indicative of airway narrowing/bronchospasm.\n"
-                "  - *Fine Crackles*: Discontinuous, explosive bursts indicative of alveolar reopening.\n"
-                "  - *Vesicular sounds with coarse crackles*: Low-frequency mucous secretion indicators.\n"
-                "- **Clinical Output**: Pattern classification, anomaly status, confidence rating, clinical severity, and structured impressions.\n"
-                "- **PDF Export**: Generates complete audio diagnostic reports with embedded acoustic visualizations."
+                "### Respiratory & Cardiopulmonary Audio Analysis\n\n"
+                "The Respiratory Audio Analysis module processes `.wav`, `.mp3`, and `.m4a` recordings (resampled to 16 kHz mono):\n"
+                "- **Acoustic Waveform & Spectrogram**: Time-domain waveform and STFT frequency spectrogram computed from decoded PCM.\n"
+                "- **Local Neural Network Screening**: Runs cached **`fabiocat/icbhi_classification`** (ICBHI 2017 Crackle & Wheeze AST classifier) and **`MIT/ast-finetuned-audioset-10-10-0.4593`** (Breathing, Cough, Wheeze, Heart sound event classification) online & offline.\n"
+                "- **Clinical Safety**: Acoustic probabilities are preliminary screening indicators—never a standalone diagnosis of infection or cancer—and require formal physician auscultation.\n"
+                "- **PDF Export**: Generates audio screening reports with embedded waveform/spectrogram visualizations."
             )
 
     # CHEST X-RAY ANALYSIS
@@ -463,14 +473,12 @@ def get_knowledge_response(query: str, recent_history: list = None, lang_code: s
             )
         else:
             return (
-                "### Chest Radiograph (X-ray) Inspection\n\n"
-                "The X-ray Analysis module provides structured radiological inspection of digital chest radiographs (PNG, JPG):\n"
-                "- **Inspection Preview**: Centered, aspect-ratio preserved display with detailed image metadata (dimensions, format, mode).\n"
-                "- **Radiological Assessment Workflow**:\n"
-                "  - Evaluates parenchymal opacities, focal consolidations, reticulonodular interstitial patterns, and costophrenic angles.\n"
-                "  - Classifies findings into Low Risk (clear fields, normal cardiothoracic ratio <0.50), Moderate Suspicion (focal consolidation), or Diffuse Interstitial Patterns.\n"
-                "- **Visual Explainability Roadmap**: Designed for future Grad-CAM heatmap overlay and Vision Transformer (ViT) integration.\n"
-                "- **Diagnostic PDF**: Downloadable clinical summary containing image preview and diagnostic impressions."
+                "### Chest Radiograph (X-ray) Analysis\n\n"
+                "The X-ray Analysis module provides AI-assisted inspection of digital chest radiographs (PNG, JPG):\n"
+                "- **Local Neural Model**: Runs locally cached **`kiselyovd/chest-xray-classifier`** (`ConvNeXt-V2-Tiny`, ~106 MB, MIT license) outputting softmax probabilities across `normal`, `bacterial_pneumonia`, and `viral_pneumonia` both online & offline.\n"
+                "- **Optional Hosted MedGemma**: Supports a user-configured dedicated `google/medgemma-2-E4B-it` HF Inference Endpoint when online with privacy consent.\n"
+                "- **Scope & Limitations**: Preliminary pneumonia screening aid only; does NOT screen for lung nodules/cancer, TB, or pneumothorax and requires qualified radiologist review.\n"
+                "- **Diagnostic PDF**: Downloadable screening report containing image preview, class probabilities, and provenance."
             )
 
     # MODEL PERFORMANCE & METRICS
@@ -563,23 +571,86 @@ def get_knowledge_response(query: str, recent_history: list = None, lang_code: s
                 "- **Mandatory Corroboration**: All findings must be corroborated by licensed pulmonologists, tissue biopsy, or thoracic imaging (HRCT)."
             )
 
+    # VIDEO rPPG & PHYSFORMER
+    if is_video_rppg:
+        return (
+            "### Facial Video rPPG & PhysFormer\n\n"
+            "The **Video Analysis** module extracts non-contact physiological vital signs from facial video recordings:\n"
+            "- **Input**: Uploaded videos (`.mp4`, `.avi`, `.mov`, `.mkv`, `.webm`, minimum ~160 frames) or browser camera recording on `localhost`/HTTPS.\n"
+            "- **Face ROI Tracking**: OpenCV Haar cascades (`haarcascade_frontalface_default` / `alt2`) locate the forehead and cheek ROI (with pre-cropped VIPL-HR/UBFC option and centered fallback if face detection fails).\n"
+            "- **PhysFormer Model**: A Spatio-Temporal Vision Transformer (`Physformer_VIPL_fold1.pkl`, running locally on CPU or CUDA GPU) recovers the raw blood-volume pulse (rPPG) waveform.\n"
+            "- **Signal Processing**: Applies detrending, 2nd-order Butterworth bandpass filtering (0.75–2.5 Hz / 45–150 BPM), and Welch Power Spectral Density (PSD) to compute resting **Heart Rate (BPM)**, **SNR (dB)**, and **Signal Quality**.\n"
+            "- **Exports**: In-memory TXT and ReportLab PDF reports with waveform, PSD plot, and Face ROI snapshot.\n\n"
+            "*Note: rPPG accuracy depends on steady ambient lighting and minimal head motion, and is for investigational screening only.*"
+        )
+
+    # JIVA AGENT & LAYA ORCHESTRATION
+    if is_agent:
+        return (
+            "### JIVA Intelligent Agent & Laya Orchestration\n\n"
+            "The **JIVA Agent** coordinates multimodal screening across **VOC, Audio, X-ray, and Video** inputs:\n"
+            "1. **Mode Separation**: Strictly separates **Patient Evaluation Mode** (explicit session uploads only, never auto-loading presets) from **Demonstration & Benchmark Mode** (pre-configured sample assets).\n"
+            "2. **Input Analyzer**: Validates file extensions, magic bytes, CSV 27-biomarker schemas, image integrity, audio headers, and video sizes.\n"
+            "3. **Laya Typed Routing + Validation Gate**: `LayaDecisionEngine` evaluates the user prompt and valid modalities to decide which adapters should run, enforced by:\n"
+            "   `Final Plan = (Laya Decisions) ∩ (Supported Modules) ∩ (Valid Inputs)`\n"
+            "   with automatic deterministic fallback if the Laya model is unavailable.\n"
+            "4. **Fault-Tolerant Orchestrator**: Executes selected adapters sequentially; if one module fails or is unavailable, valid results from other modalities are still preserved and aggregated.\n"
+            "5. **Provenance & Reports**: Exports consolidated **PDF, DOCX, HTML, and JSON** reports recording mode (`DEMO` vs `USER`), evaluated filenames, executed vs failed/skipped modalities, and strict medical disclaimers."
+        )
+
+    # MODALITY FAILURES & OFFLINE BEHAVIOR
+    if is_failure_or_offline:
+        return (
+            "### Modality Failure Handling & Offline Mode\n\n"
+            "**What to do if a modality fails or is rejected:**\n"
+            "- Check the **Input Identification & Validation** message (for example, VOC CSVs require all 27 named biomarker columns; videos need >= 160 frames; X-rays must be valid PNG/JPEG images >= 32x32 px).\n"
+            "- In the **JIVA Agent**, a failure in one modality never crashes the remaining valid modules. Failed or skipped modalities are explicitly logged and **never treated as normal/negative findings**.\n\n"
+            "**Online vs. Offline Execution:**\n"
+            "- **Works Locally Offline**: SQLite login/registration, VOC ML classification/regression/SHAP, uploaded Audio DSP waveform/spectral analysis, uploaded X-ray pixel inspection, uploaded Video PhysFormer rPPG inference, Laya cached/deterministic agent routing, Ask JIVA knowledge-base Q&A, and PDF/DOCX/HTML/JSON report downloads.\n"
+            "- **Requires Internet**: Downloading uncached HuggingFace models, Google Speech Recognition voice transcription, and external WebRTC STUN relays (local `localhost` camera capture still works locally via host ICE candidates)."
+        )
+
     # ACTIVE SESSION RESULT INTERPRETATION
     if is_active_result:
         import streamlit as st
-        active_voc = st.session_state.get("last_voc_prediction")
+        active_voc = st.session_state.get("latest_voc_result") or st.session_state.get("last_voc_prediction")
+        active_vitals = st.session_state.get("vital_signs_findings")
+        active_agent = st.session_state.get("agent_result")
+
+        sections = []
         if active_voc and isinstance(active_voc, dict):
             p_class = active_voc.get("predicted_class", "Not available")
-            conf = active_voc.get("confidence", "N/A")
-            return (
-                f"### Your Active Session VOC Result\n\n"
-                f"- **Predicted Class**: **{p_class}**\n"
-                f"- **Prediction Confidence**: **{conf}**\n\n"
-                f"**Clinical Interpretation**:\n"
-                f"- **Control**: Breath biomarker concentrations are within normal healthy baseline ranges.\n"
-                f"- **Benign**: Biomarker deviations correlate with non-malignant pulmonary conditions (e.g. benign nodule or chronic inflammation).\n"
-                f"- **Cancer**: Elevated aldehyde and ketone profiles correlate with malignant cellular metabolic patterns. Requires clinical follow-up.\n\n"
-                f"*Remember: This is an AI-assisted statistical risk assessment and not a clinical diagnosis.*"
+            conf = active_voc.get("confidence_pct", active_voc.get("confidence", "N/A"))
+            conf_fmt = f"{conf:.2f}%" if isinstance(conf, (int, float)) else str(conf)
+            sections.append(
+                f"#### Active VOC Result\n"
+                f"- **Predicted Class**: **{p_class}** ({conf_fmt})\n"
+                f"- *Control*: within baseline ranges; *Benign*: non-malignant alteration; *Cancer*: elevated risk signature requiring clinical follow-up."
             )
+        if active_vitals and isinstance(active_vitals, dict):
+            sections.append(
+                f"#### Active Video rPPG Result\n"
+                f"- **Heart Rate**: **{active_vitals.get('heart_rate', 'N/A')} BPM** "
+                f"({active_vitals.get('status_classification', 'N/A')}, Signal Quality: {active_vitals.get('signal_quality', 'Unknown')})"
+            )
+        if active_agent is not None and hasattr(active_agent, "successful_modules"):
+            sections.append(
+                f"#### Active JIVA Agent Run (`{active_agent.evaluation_mode}`)\n"
+                f"- **Executed**: {', '.join(active_agent.successful_modules).upper() or 'None'}\n"
+                f"- **Impression**: {active_agent.clinical_impression}"
+            )
+        if sections:
+            return (
+                "### Your Active Session Screening Results\n\n"
+                + "\n\n".join(sections)
+                + "\n\n*Disclaimer: All JIVA outputs are investigational screening aids, not confirmed clinical diagnoses.*"
+            )
+        return (
+            "### Active Session Screening Results\n\n"
+            "No completed screening results are currently loaded in this session. "
+            "Run an analysis in **VOC Analysis**, **Audio Analysis**, **X-ray Analysis**, **Video Analysis**, or **JIVA Agent**, "
+            "and I can help explain the outputs and limitations."
+        )
 
     # GENERAL JIVA FALLBACK (Always grounded in JIVA)
     if lang_code == "te-IN":

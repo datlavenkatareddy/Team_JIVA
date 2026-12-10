@@ -117,7 +117,7 @@ def detect_face_roi(first_frames, is_pre_cropped=False):
         bbox = (0, 0, w_orig, h_orig)
         annotated = first_frames[0].copy()
         cv2.rectangle(annotated, (4, 4), (w_orig - 4, h_orig - 4), (75, 99, 230), 2)
-        return bbox, cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), True
+        return bbox, cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), True, 1
 
     # Try default and alt2 Haar cascades
     cascade_paths = [
@@ -126,6 +126,7 @@ def detect_face_roi(first_frames, is_pre_cropped=False):
     ]
     
     found_box = None
+    faces_count = 0
     annotated_sample = first_frames[0].copy()
 
     for casc_path in cascade_paths:
@@ -140,6 +141,7 @@ def detect_face_roi(first_frames, is_pre_cropped=False):
             faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=3, minSize=(60, 60))
             
             if len(faces) > 0:
+                faces_count = max(faces_count, len(faces))
                 # Pick largest detected face
                 best_face = max(faces, key=lambda b: b[2] * b[3])
                 x, y, w, h = best_face
@@ -163,11 +165,12 @@ def detect_face_roi(first_frames, is_pre_cropped=False):
         x1, y1, x2, y2 = found_box
         # Draw bounding box on sample frame for user verification
         cv2.rectangle(annotated_sample, (x1, y1), (x2, y2), (75, 99, 230), 3)
+        label_txt = f"Face ROI Detected ({faces_count} face{'s' if faces_count > 1 else ''})"
         cv2.putText(
-            annotated_sample, "Face ROI Detected", (x1, max(20, y1 - 10)),
+            annotated_sample, label_txt, (x1, max(20, y1 - 10)),
             cv2.FONT_HERSHEY_SIMPLEX, 0.65, (75, 99, 230), 2, cv2.LINE_AA
         )
-        return found_box, cv2.cvtColor(annotated_sample, cv2.COLOR_BGR2RGB), True
+        return found_box, cv2.cvtColor(annotated_sample, cv2.COLOR_BGR2RGB), True, faces_count
     else:
         # Fallback to centered crop if face not detected
         center_w, center_h = int(w_orig * 0.65), int(h_orig * 0.65)
@@ -180,7 +183,7 @@ def detect_face_roi(first_frames, is_pre_cropped=False):
             annotated_sample, "Auto-Centered Crop (Face Detector Soft Fallback)", (x1, max(20, y1 - 10)),
             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 99, 75), 2, cv2.LINE_AA
         )
-        return (x1, y1, x2, y2), cv2.cvtColor(annotated_sample, cv2.COLOR_BGR2RGB), False
+        return (x1, y1, x2, y2), cv2.cvtColor(annotated_sample, cv2.COLOR_BGR2RGB), False, 0
 
 
 def extract_video_tensor(video_path, is_pre_cropped=False, num_frames=160):
@@ -228,7 +231,7 @@ def extract_video_tensor(video_path, is_pre_cropped=False, num_frames=160):
         )
 
     # Detect face ROI on initial sample frames
-    bbox, annotated_frame_rgb, face_found = detect_face_roi(raw_frames[:25], is_pre_cropped=is_pre_cropped)
+    bbox, annotated_frame_rgb, face_found, faces_count = detect_face_roi(raw_frames[:25], is_pre_cropped=is_pre_cropped)
     x1, y1, x2, y2 = bbox
 
     # Crop ROI and resize each frame to 128x128
@@ -249,7 +252,7 @@ def extract_video_tensor(video_path, is_pre_cropped=False, num_frames=160):
     np_clip = np_clip.transpose((3, 0, 1, 2))  # (3, 160, 128, 128)
     tensor = torch.from_numpy(np_clip).unsqueeze(0).float()
 
-    return tensor, fps, total_frames, bbox, annotated_frame_rgb, face_found
+    return tensor, fps, total_frames, bbox, annotated_frame_rgb, face_found, faces_count
 
 
 def calculate_hr_from_rppg(rppg_raw, fps):
@@ -375,7 +378,7 @@ def process_face_video(video_source, is_pre_cropped=False, model_path=None, prog
             progress_callback(0.20, "Extracting video frames and tracking facial ROI...")
 
         # Extract frames, detect face, normalize tensor
-        tensor, fps, total_frames, bbox, annotated_frame_rgb, face_found = extract_video_tensor(
+        tensor, fps, total_frames, bbox, annotated_frame_rgb, face_found, faces_count = extract_video_tensor(
             video_path, is_pre_cropped=is_pre_cropped, num_frames=160
         )
 
@@ -449,6 +452,7 @@ def process_face_video(video_source, is_pre_cropped=False, model_path=None, prog
             "psd_freqs": hr_results["freqs"].tolist(),
             "psd_power": hr_results["psd"].tolist(),
             "face_detected": face_found,
+            "faces_detected_count": faces_count,
             "face_bbox": bbox,
             "annotated_frame": annotated_frame_rgb,
             "clinical_impression": impression,

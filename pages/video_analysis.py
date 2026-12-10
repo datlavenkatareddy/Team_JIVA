@@ -168,18 +168,22 @@ class JIVABrowserRecorder(VideoProcessorBase):
 
 def render_video_analysis():
 
-    # Connectivity is checked once per render. Live WebRTC capture depends on
-    # network connectivity; uploaded clips remain available offline.
+    # Connectivity is checked once per render. Local WebRTC camera capture on localhost
+    # works offline using local host ICE candidates (empty iceServers), while remote
+    # non-localhost deployments may use Google STUN when online.
     is_online = check_connectivity()
 
     # =========================================================
-    # PRELOAD PHYFORMER
+    # PRELOAD PHYSFORMER
     # =========================================================
 
+    physformer_loaded = True
+    physformer_error = None
     try:
         load_physformer_model()
-    except Exception:
-        pass
+    except Exception as model_err:
+        physformer_loaded = False
+        physformer_error = str(model_err)
 
 
     # =========================================================
@@ -509,7 +513,7 @@ def render_video_analysis():
                 margin-bottom:0.4rem;
                 letter-spacing:-0.03em;
             ">
-                Vital Signs — Video rPPG
+                Vital Signs - Video rPPG
             </div>
 
             <div style="
@@ -655,30 +659,29 @@ def render_video_analysis():
         ):
 
             if not is_online:
-                st.warning(
-                    "Live camera capture is unavailable offline. "
-                    "Use Upload Video File to analyze a clip locally."
+                st.info(
+                    "Offline Local Mode: Browser camera capture runs via local WebRTC host candidates "
+                    "(requires browser camera permission on localhost or HTTPS; no internet needed)."
                 )
-            else:
-                st.html(
-                    """
-                    <div class="vital-card vital-card-soft"
-                         style="margin-bottom:1rem;">
+            st.html(
+                """
+                <div class="vital-card vital-card-soft"
+                     style="margin-bottom:1rem;">
 
-                        <div class="vital-label">
-                            Live Camera Capture
-                        </div>
-
-                        <div class="vital-text">
-                            The deployed app uses your browser camera.
-                            Keep your face centered with steady lighting.
-                            JIVA captures the first 160 frames and saves
-                            them for the existing PhysFormer pipeline.
-                        </div>
-
+                    <div class="vital-label">
+                        Live Camera Capture
                     </div>
-                    """
-                )
+
+                    <div class="vital-text">
+                        The app uses your browser camera (getUserMedia).
+                        Keep your face centered with steady lighting.
+                        JIVA captures the first 160 frames and processes them locally
+                        with the PhysFormer rPPG pipeline.
+                    </div>
+
+                </div>
+                """
+            )
 
 
             auto_analyze = st.checkbox(
@@ -687,7 +690,6 @@ def render_video_analysis():
                     "after recording"
                 ),
                 value=True,
-                disabled=not is_online,
                 key="chk_auto_analyze"
             )
 
@@ -757,7 +759,6 @@ def render_video_analysis():
                         "🔴 Record 5-Second Video",
                         type="primary",
                         width="stretch",
-                        disabled=not is_online,
                         key="btn_start_camera_rec"
                     ):
 
@@ -1108,22 +1109,7 @@ def render_video_analysis():
             == "Record Live Video with Camera 📹"
         ):
 
-            if not is_online:
-                st.html(
-                    """
-                    <div class="video-preview-box">
-                        <div class="video-preview-title"
-                             style="color:#B45309;">
-                            Camera Unavailable Offline
-                        </div>
-                        <div class="video-preview-box-sub">
-                            Use Upload Video File to analyze a clip locally.
-                        </div>
-                    </div>
-                    """
-                )
-
-            elif st.session_state.get(
+            if st.session_state.get(
                 "camera_recording_active",
                 False
             ):
@@ -1155,6 +1141,11 @@ def render_video_analysis():
                     )
 
 
+                rtc_cfg = (
+                    {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
+                    if is_online
+                    else {"iceServers": []}
+                )
                 webrtc_ctx = webrtc_streamer(
                     key=(
                         "jiva-browser-camera-"
@@ -1179,19 +1170,7 @@ def render_video_analysis():
                         },
                         "audio": False
                     },
-                    rtc_configuration={
-                        "iceServers": [
-                            {
-                                "urls": [
-                                    (
-                                        "stun:"
-                                        "stun.l.google.com:"
-                                        "19302"
-                                    )
-                                ]
-                            }
-                        ]
-                    },
+                    rtc_configuration=rtc_cfg,
                     async_processing=True,
                     media_toggle_controls=False
                 )
@@ -1706,6 +1685,23 @@ def render_video_analysis():
             """
         )
 
+
+        if not physformer_loaded:
+            st.warning(
+                f"PhysFormer weights unavailable ({physformer_error}). "
+                "Local rPPG inference requires Physformer_VIPL_fold1.pkl under models/."
+            )
+
+        if not findings.get("face_detected", True):
+            st.warning(
+                "No frontal face was reliably detected by Haar cascade; an auto-centered crop fallback "
+                "was used. rPPG heart-rate accuracy may be reduced."
+            )
+        elif int(findings.get("faces_detected_count", 1) or 1) > 1:
+            st.info(
+                f"Multiple faces ({findings.get('faces_detected_count')}) were detected in the video. "
+                "The largest foreground face ROI was selected for rPPG extraction."
+            )
 
         st.markdown(
             "## Physiological Analysis Report"
@@ -2368,7 +2364,11 @@ def render_video_analysis():
         video_src_name = (
             uploaded_file.name
             if ("uploaded_file" in locals() and uploaded_file is not None)
-            else "Patient Facial Video Recording"
+            else (
+                os.path.basename(sample_path)
+                if ("sample_path" in locals() and sample_path)
+                else "Recorded Camera Clip"
+            )
         )
         conf_val = findings.get("confidence_score", 0.0)
         conf_str = f"{conf_val * 100:.1f}%" if isinstance(conf_val, (int, float)) and conf_val <= 1.0 else f"{conf_val}%" if isinstance(conf_val, (int, float)) else str(conf_val)

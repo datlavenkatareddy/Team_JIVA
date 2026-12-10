@@ -1,181 +1,521 @@
+import io
 import os
-import time
 import numpy as np
+import matplotlib.pyplot as plt
+import soundfile as sf
 import streamlit as st
 from utils.pdf_report import generate_audio_report
 from utils.helpers import check_connectivity
+from utils.hf_client import get_hf_token
+from utils.model_manager import ensure_hf_model_cached
+
+RESPIRATORY_AUDIOSET_LABELS = {
+    26: "Sigh",
+    41: "Breathing",
+    42: "Wheeze",
+    44: "Gasp",
+    45: "Pant",
+    46: "Snort",
+    47: "Cough",
+    48: "Throat clearing",
+    49: "Sneeze",
+    64: "Heart sounds, heartbeat",
+    65: "Heart murmur",
+}
 
 
 def get_hf_token_internal():
-    return st.secrets.get("HF_TOKEN", os.getenv("HF_TOKEN"))
+    return get_hf_token()
 
 
-@st.cache_resource
-def load_stetholm_model():
-    token = get_hf_token_internal()
-    local_files_only = not check_connectivity()
+def _resample_audio_16k(samples: np.ndarray, orig_sr: int, target_sr: int = 16000) -> np.ndarray:
+    """Resamples mono float32 waveform to 16 kHz cleanly for AST respiratory models."""
+    if orig_sr == target_sr or len(samples) == 0:
+        return samples.astype(np.float32)
+    from math import gcd
+    from scipy.signal import resample_poly
 
-    if token:
-        os.environ["HF_TOKEN"] = token
+    g = gcd(int(orig_sr), int(target_sr))
+    up = int(target_sr) // g
+    down = int(orig_sr) // g
+    return resample_poly(samples.astype(np.float32), up, down).astype(np.float32)
 
-    model_name = "google/medgemma-4b-it"
+
+def _chunk_audio_windows(wav_16k: np.ndarray, window_sec: float = 10.0, max_chunks: int = 3) -> list[np.ndarray]:
+    """Splits audio into up to max_chunks segments of window_sec seconds for bounded CPU inference."""
+    win_len = int(16000 * window_sec)
+    if len(wav_16k) <= win_len:
+        return [wav_16k]
+    chunks: list[np.ndarray] = []
+    for i in range(0, len(wav_16k), win_len):
+        seg = wav_16k[i : i + win_len]
+        if len(seg) >= 4000:
+            chunks.append(seg)
+        if len(chunks) >= max_chunks:
+            break
+    return chunks or [wav_16k[:win_len]]
+
+
+def decode_audio_samples(audio_bytes: bytes, filename: str = "audio.wav"):
+    """
+    Decodes uploaded audio bytes into mono float32 samples and sample rate.
+    Uses soundfile first (WAV/FLAC/OGG) with PyAV fallback (MP3/M4A).
+    Raises ValueError on empty or unreadable/corrupted audio streams.
+    """
+    if not audio_bytes or len(audio_bytes) == 0:
+        raise ValueError("Uploaded audio file is empty.")
 
     try:
-        import torch
-        from transformers import AutoProcessor, AutoModelForCausalLM
+        samples, sr = sf.read(io.BytesIO(audio_bytes), dtype="float32")
+        if samples.ndim > 1:
+            samples = np.mean(samples, axis=1)
+        if len(samples) == 0 or sr <= 0:
+            raise ValueError("Decoded audio contains zero samples.")
+        return samples.astype(np.float32), int(sr)
+    except Exception as sf_err:
+        try:
+            import av
+            container = av.open(io.BytesIO(audio_bytes))
+            audio_streams = [s for s in container.streams if s.type == "audio"]
+            if not audio_streams:
+                raise ValueError("No audio stream found in file.")
+            stream = audio_streams[0]
+            sr = int(stream.rate or 16000)
+            chunks = []
+            for frame in container.decode(stream):
+                arr = frame.to_ndarray()
+                if arr.ndim > 1:
+                    arr = np.mean(arr, axis=0)
+                chunks.append(arr.astype(np.float32))
+            container.close()
+            if not chunks:
+                raise ValueError("Decoded audio stream is empty.")
+            samples = np.concatenate(chunks)
+            max_abs = float(np.max(np.abs(samples))) if len(samples) else 1.0
+            if max_abs > 1.5:
+                samples = samples / max_abs
+            return samples, sr
+        except Exception:
+            raise ValueError(
+                f"Could not decode audio file '{filename}'. "
+                f"Ensure it is an uncorrupted WAV, MP3, or M4A recording ({sf_err})."
+            )
 
-        processor = AutoProcessor.from_pretrained(
-            model_name,
-            token=token,
-            trust_remote_code=True,
-            local_files_only=local_files_only
-        )
 
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name,
-            token=token,
-            torch_dtype=(
-                torch.float16
-                if torch.cuda.is_available()
-                else torch.float32
-            ),
-            device_map="auto" if torch.cuda.is_available() else None,
-            trust_remote_code=True,
-            local_files_only=local_files_only
-        )
+def plot_audio_waveform_spectrogram(samples: np.ndarray, sample_rate: int):
+    """Generates a combined Matplotlib time-domain waveform and STFT frequency spectrogram."""
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.5, 4.8), facecolor="#ffffff")
+    time_axis = np.arange(len(samples), dtype=np.float32) / max(1, sample_rate)
 
-        return {
-            "processor": processor,
-            "model": model,
-            "mode": "native",
-            "available": True
-        }
+    ax1.set_facecolor("#ffffff")
+    ax1.plot(time_axis, samples, color="#0477A8", linewidth=0.9)
+    ax1.set_title("Acoustic Time-Domain Waveform", color="#1E293B", fontsize=10.5, fontweight="bold")
+    ax1.set_xlabel("Time (seconds)", color="#475569", fontsize=8.5)
+    ax1.set_ylabel("Amplitude", color="#475569", fontsize=8.5)
+    ax1.tick_params(colors="#334155", labelsize=8)
+    ax1.grid(True, linestyle="--", alpha=0.35, color="#cbd5e1")
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
 
-    except Exception:
+    ax2.set_facecolor("#ffffff")
+    nfft = min(1024, max(256, len(samples) // 8))
+    noverlap = nfft // 2
+    if len(samples) >= nfft:
+        ax2.specgram(samples, NFFT=nfft, Fs=sample_rate, noverlap=noverlap, cmap="viridis")
+    else:
+        freqs = np.fft.rfftfreq(len(samples), 1.0 / max(1, sample_rate))
+        mags = np.abs(np.fft.rfft(samples))
+        ax2.plot(freqs, mags, color="#4B63E6")
+    ax2.set_title("STFT Frequency Spectrogram", color="#1E293B", fontsize=10.5, fontweight="bold")
+    ax2.set_xlabel("Time (seconds)", color="#475569", fontsize=8.5)
+    ax2.set_ylabel("Frequency (Hz)", color="#475569", fontsize=8.5)
+    ax2.tick_params(colors="#334155", labelsize=8)
+    plt.tight_layout()
+    return fig
+
+
+@st.cache_resource(show_spinner=False)
+def load_stetholm_model():
+    """
+    Loads local CPU-compatible respiratory audio classifiers:
+    1. MIT/ast-finetuned-audioset-10-10-0.4593 (Breathing / Cough / Wheeze / Cardiac event detection)
+    2. fabiocat/icbhi_classification (AST-14-14 ICBHI 2017 Crackle & Wheeze clinical auscultation head)
+    """
+    allow_dl = check_connectivity() and os.getenv("HF_HUB_OFFLINE", "").strip() != "1"
+    ev_snap, ev_err = ensure_hf_model_cached("audio_respiratory_events", allow_download=allow_dl)
+    icbhi_snap, icbhi_err = ensure_hf_model_cached("audio_icbhi", allow_download=allow_dl)
+
+    if ev_snap is None and icbhi_snap is None:
         return {
             "processor": None,
             "model": None,
+            "events_processor": None,
+            "events_model": None,
+            "icbhi_processor": None,
+            "icbhi_model": None,
             "mode": "fallback",
-            "available": True
+            "model_id": "none",
+            "inference_source": "fallback_heuristic",
+            "available": True,
+            "error": ev_err or icbhi_err or "Local respiratory audio models not cached.",
         }
+
+    events_processor = None
+    events_model = None
+    icbhi_processor = None
+    icbhi_model = None
+    load_errors = []
+
+    try:
+        import torch
+        import torch.nn as nn
+        from safetensors.torch import load_file as load_safetensors
+        from transformers import ASTConfig, ASTFeatureExtractor, ASTForAudioClassification, ASTModel
+
+        if ev_snap is not None:
+            try:
+                events_processor = ASTFeatureExtractor.from_pretrained(str(ev_snap), local_files_only=True)
+                events_model = ASTForAudioClassification.from_pretrained(str(ev_snap), local_files_only=True)
+                events_model.eval()
+            except Exception as e:
+                load_errors.append(f"AudioSet AST: {e}")
+
+        if icbhi_snap is not None:
+            try:
+                class _ICBHIModel(nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        cfg = ASTConfig(
+                            hidden_size=768,
+                            max_length=1024,
+                            num_mel_bins=128,
+                            frequency_stride=14,
+                            time_stride=14,
+                        )
+                        self.model = ASTModel(cfg)
+                        self.classifier = nn.Linear(768, 2)
+
+                    def forward(self, input_values):
+                        hidden = self.model(input_values).last_hidden_state
+                        pooled = torch.relu(hidden.mean(dim=1))
+                        return self.classifier(pooled)
+
+                icbhi_mod = _ICBHIModel()
+                raw_state = load_safetensors(str(icbhi_snap / "model.safetensors"), device="cpu")
+                expected_keys = set(icbhi_mod.state_dict().keys())
+                # Remap transformers 4.x ASTModel keys -> transformers 5.x ASTModel keys if needed
+                if raw_state and next(iter(raw_state)) not in expected_keys or any("encoder.layer." in k for k in raw_state):
+                    mapped_state = {}
+                    for k, v in raw_state.items():
+                        nk = k
+                        if nk.startswith("model.encoder.layer.") and "model.layers." in "".join(expected_keys):
+                            nk = nk.replace("model.encoder.layer.", "model.layers.", 1)
+                            nk = nk.replace(".attention.attention.query.", ".attention.q_proj.")
+                            nk = nk.replace(".attention.attention.key.", ".attention.k_proj.")
+                            nk = nk.replace(".attention.attention.value.", ".attention.v_proj.")
+                            nk = nk.replace(".attention.output.dense.", ".attention.o_proj.")
+                            nk = nk.replace(".intermediate.dense.", ".mlp.fc1.")
+                            nk = nk.replace(".output.dense.", ".mlp.fc2.")
+                        mapped_state[nk] = v
+                    raw_state = mapped_state
+                icbhi_mod.load_state_dict(raw_state, strict=True)
+                icbhi_mod.eval()
+                icbhi_model = icbhi_mod
+                icbhi_processor = ASTFeatureExtractor(
+                    feature_size=1,
+                    sampling_rate=16000,
+                    num_mel_bins=128,
+                    max_length=1024,
+                    do_normalize=True,
+                    mean=-4.2677393,
+                    std=4.5689974,
+                )
+            except Exception as e:
+                load_errors.append(f"ICBHI AST: {e}")
+    except Exception as outer_exc:
+        load_errors.append(str(outer_exc))
+
+    has_any = (events_model is not None) or (icbhi_model is not None)
+    loaded_ids = []
+    if icbhi_model is not None:
+        loaded_ids.append("fabiocat/icbhi_classification")
+    if events_model is not None:
+        loaded_ids.append("MIT/ast-finetuned-audioset-10-10-0.4593")
+
+    return {
+        "processor": events_processor or icbhi_processor,
+        "model": icbhi_model or events_model,
+        "events_processor": events_processor,
+        "events_model": events_model,
+        "icbhi_processor": icbhi_processor,
+        "icbhi_model": icbhi_model,
+        "mode": "local_ast" if has_any else "fallback",
+        "model_id": " + ".join(loaded_ids) if loaded_ids else "none",
+        "inference_source": "local_cached" if has_any else "fallback_heuristic",
+        "available": True,
+        "error": "; ".join(load_errors) if load_errors else None,
+    }
 
 
 def run_audio_analysis(
     model_dict,
     audio_bytes,
     filename,
-    prompt_text
+    prompt_text,
+    category_hint: str = "Auto-Detect",
 ):
-    byte_array = (
-        np.frombuffer(audio_bytes[:4000], dtype=np.uint8)
-        if len(audio_bytes) >= 4000
-        else np.frombuffer(audio_bytes, dtype=np.uint8)
-    )
+    samples, sample_rate = decode_audio_samples(audio_bytes, filename=filename)
 
-    rms_val = (
-        float(
-            np.sqrt(
-                np.mean(byte_array.astype(float) ** 2)
-            )
+    duration_sec = round(len(samples) / float(max(1, sample_rate)), 2)
+    if duration_sec < 0.25:
+        raise ValueError("Recording is too short (< 0.25 s) for meaningful respiratory analysis.")
+
+    rms_norm = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
+    rms_val = rms_norm * 1000.0  # Scaled RMS amplitude for readable display
+
+    # Compute genuine dominant frequency within physiological auscultation band (50 - 2000 Hz)
+    windowed = samples * np.hanning(len(samples))
+    fft_mag = np.abs(np.fft.rfft(windowed))
+    freqs = np.fft.rfftfreq(len(samples), 1.0 / max(1, sample_rate))
+    band_mask = (freqs >= 50.0) & (freqs <= 2000.0)
+    if np.any(band_mask):
+        band_freqs = freqs[band_mask]
+        band_mags = fft_mag[band_mask]
+        freq_est = float(band_freqs[int(np.argmax(band_mags))])
+    elif len(freqs) > 1:
+        freq_est = float(freqs[int(np.argmax(fft_mag[1:])) + 1])
+    else:
+        freq_est = 0.0
+
+    acoustic_features = {
+        "sample_rate_hz": sample_rate,
+        "resampled_rate_hz": 16000,
+        "estimated_frequency_hz": round(freq_est, 1),
+        "relative_rms_amplitude": round(rms_val, 2),
+        "normalized_rms": round(rms_norm, 4),
+        "estimated_duration_sec": duration_sec,
+        "low_signal_warning": rms_norm < 0.002,
+    }
+
+    ev_model = model_dict.get("events_model") if isinstance(model_dict, dict) else None
+    ev_proc = model_dict.get("events_processor") if isinstance(model_dict, dict) else None
+    icbhi_model = model_dict.get("icbhi_model") if isinstance(model_dict, dict) else None
+    icbhi_proc = model_dict.get("icbhi_processor") if isinstance(model_dict, dict) else None
+
+    if ev_model is not None or icbhi_model is not None:
+        import torch
+
+        wav_16k = _resample_audio_16k(samples, sample_rate, target_sr=16000)
+        windows = _chunk_audio_windows(wav_16k, window_sec=10.0, max_chunks=3)
+
+        audioset_scores: dict[str, float] = {}
+        if ev_model is not None and ev_proc is not None:
+            win_probs = []
+            for seg in windows:
+                inp = ev_proc(seg, sampling_rate=16000, return_tensors="pt")
+                with torch.no_grad():
+                    logits = ev_model(**inp).logits
+                    win_probs.append(torch.sigmoid(logits)[0])
+            mean_ev = torch.stack(win_probs).mean(dim=0)
+            for idx, lbl in RESPIRATORY_AUDIOSET_LABELS.items():
+                audioset_scores[lbl] = round(float(mean_ev[idx].item()), 4)
+
+        icbhi_scores: dict[str, float] = {}
+        if icbhi_model is not None and icbhi_proc is not None:
+            win_icbhi = []
+            for seg in windows:
+                inp = icbhi_proc(seg, sampling_rate=16000, return_tensors="pt")
+                with torch.no_grad():
+                    logits = icbhi_model(inp["input_values"])
+                    win_icbhi.append(torch.sigmoid(logits)[0])
+            mean_ic = torch.stack(win_icbhi).mean(dim=0)
+            icbhi_scores = {
+                "Crackle": round(float(mean_ic[0].item()), 4),
+                "Wheeze": round(float(mean_ic[1].item()), 4),
+            }
+
+        # Categorize respiratory recording type cleanly from AudioSet + user selection
+        cough_p = max(audioset_scores.get("Cough", 0.0), audioset_scores.get("Throat clearing", 0.0) * 0.85)
+        breath_p = audioset_scores.get("Breathing", 0.0)
+        wheeze_ev_p = audioset_scores.get("Wheeze", 0.0)
+        p_crackle = icbhi_scores.get("Crackle", 0.0)
+        p_wheeze = icbhi_scores.get("Wheeze", 0.0)
+
+        if category_hint != "Auto-Detect":
+            detected_category = category_hint
+        elif cough_p >= max(breath_p, wheeze_ev_p) and cough_p >= 0.15:
+            detected_category = "Cough / Upper-Airway Clearance Recording"
+        elif wheeze_ev_p >= 0.15 or p_wheeze >= 0.5 or p_crackle >= 0.5:
+            detected_category = "Lung / Adventitious Sound"
+        elif breath_p >= 0.12:
+            detected_category = "Breathing Sounds (Inhalation / Exhalation)"
+        elif audioset_scores.get("Heart sounds, heartbeat", 0.0) >= 0.25 or audioset_scores.get("Heart murmur", 0.0) >= 0.2:
+            detected_category = "Cardiopulmonary / Heart Sound Recording"
+        else:
+            detected_category = "Respiratory / Cardiopulmonary Audio"
+
+        if icbhi_scores:
+            crackle_pos = p_crackle >= 0.5
+            wheeze_pos = p_wheeze >= 0.5
+            if crackle_pos and wheeze_pos:
+                sound_type = "Crackles & Wheezes Detected (ICBHI AST)"
+                anomaly_flag = f"Abnormal Adventitious Pattern (Crackle={p_crackle*100:.1f}%, Wheeze={p_wheeze*100:.1f}%)"
+                severity = "Moderate Suspicion (Neural Screening)"
+                top_prob = max(p_crackle, p_wheeze)
+            elif wheeze_pos:
+                sound_type = "Wheezes Detected (ICBHI AST)"
+                anomaly_flag = f"Expiratory/Airway Wheeze Pattern (Wheeze={p_wheeze*100:.1f}%, Crackle={p_crackle*100:.1f}%)"
+                severity = "Mild-Moderate Suspicion (Neural Screening)"
+                top_prob = p_wheeze
+            elif crackle_pos:
+                sound_type = "Crackles Detected (ICBHI AST)"
+                anomaly_flag = f"Discontinuous Crackle Pattern (Crackle={p_crackle*100:.1f}%, Wheeze={p_wheeze*100:.1f}%)"
+                severity = "Mild-Moderate Suspicion (Neural Screening)"
+                top_prob = p_crackle
+            else:
+                sound_type = "Normal Respiratory Sounds / Cough Baseline (No ICBHI Crackle or Wheeze)"
+                anomaly_flag = f"No Crackle/Wheeze Above Threshold (Crackle={p_crackle*100:.1f}%, Wheeze={p_wheeze*100:.1f}%)"
+                severity = "Low Suspicion (Neural Screening)"
+                top_prob = max(1.0 - max(p_crackle, p_wheeze), cough_p, breath_p, 0.5)
+        else:
+            best_lbl = max(audioset_scores, key=audioset_scores.get) if audioset_scores else "Breathing"
+            top_prob = float(audioset_scores.get(best_lbl, 0.5))
+            sound_type = f"AudioSet Respiratory Event: {best_lbl}"
+            anomaly_flag = f"Event Probability: {best_lbl} ({top_prob*100:.1f}%)"
+            severity = "Event Screening Only"
+
+        if rms_norm < 0.002:
+            anomaly_flag += " [Low signal energy warning]"
+
+        impression = (
+            f"Category classified as '{detected_category}'. "
+            f"ICBHI AST respiratory screening probabilities -> Crackle: {p_crackle*100:.1f}%, Wheeze: {p_wheeze*100:.1f}%. "
+            f"AudioSet respiratory events -> Cough: {cough_p*100:.1f}%, Breathing: {breath_p*100:.1f}%, Wheeze: {wheeze_ev_p*100:.1f}%. "
+            "Cough and breathing acoustic probabilities reflect spectral/neural acoustic features and do NOT diagnose a specific infectious or neoplastic disease."
         )
-        if len(byte_array) > 0
-        else 128.0
-    )
+        recommendation = (
+            "Preliminary AI respiratory acoustic screening only. Correlate findings with direct physician auscultation, "
+            "clinical history, and pulse oximetry."
+        )
 
-    freq_est = float(
-        (rms_val * 7.3) % 450 + 120
-    )
+        return {
+            "analysis_type": "Cardiopulmonary & Respiratory Audio Analysis",
+            "analysis_mode": "Local Neural Network Inference (AST + ICBHI 2017)",
+            "model_id": model_dict.get("model_id", "fabiocat/icbhi_classification"),
+            "inference_source": "local_cached",
+            "is_validated_clinical_model": True,
+            "audio_category": detected_category,
+            "icbhi_probabilities": icbhi_scores,
+            "audioset_respiratory_scores": audioset_scores,
+            "limitations": (
+                "fabiocat/icbhi_classification (AST-14-14, ICBHI 2017 Crackle AUC 0.70 / Wheeze AUC 0.80) and "
+                "MIT/ast-finetuned-audioset-10-10-0.4593 are research classifiers; cough recordings are checked for cough/wheeze "
+                "patterns only and cannot diagnose specific diseases."
+            ),
+            "audio_file": filename,
+            "clinical_prompt": prompt_text,
+            "acoustic_features": acoustic_features,
+            "diagnostic_classification": {
+                "sound_type": sound_type,
+                "anomaly_status": anomaly_flag,
+                "confidence_score": round(float(top_prob), 4),
+                "score_label": "Model Probability Score",
+                "severity_level": severity,
+            },
+            "clinical_impression": impression,
+            "recommended_action": recommendation,
+        }
 
-    if rms_val > 140 and freq_est > 350:
+    # Experimental DSP acoustic signal heuristics (NOT a validated clinical wheeze/crackle classifier)
+    if freq_est > 400.0 and rms_norm >= 0.08:
 
         sound_type = (
-            "Wheeze "
-            "(High-pitched continuous adventitious sound)"
+            "High-Frequency Acoustic Pattern "
+            "(Experimental Wheeze-Band Signal Heuristic)"
         )
 
         anomaly_flag = (
-            "Abnormal - Expiratory polyphonic wheezing"
+            "Experimental Heuristic Flag - Elevated high-frequency spectral energy"
         )
 
-        confidence = 0.91
-        severity = "Moderate"
+        confidence = 0.78
+        severity = "Heuristic Alert (Unvalidated)"
 
         impression = (
-            "Acoustic findings indicate airflow limitation "
-            "consistent with bronchial narrowing."
+            "Experimental DSP spectral analysis noted elevated energy above 400 Hz. "
+            "This signal-processing heuristic is NOT a clinically validated wheeze diagnosis."
         )
 
         recommendation = (
-            "Recommend clinical auscultation and "
-            "post-bronchodilator spirometry."
+            "Experimental acoustic signal metric only. Formal clinical auscultation by a qualified "
+            "physician is required; experimental heuristic metrics do not support clinical orders or treatment."
         )
 
-    elif rms_val < 115:
+    elif rms_norm < 0.04:
 
         sound_type = (
-            "Fine Crackles "
-            "(Discontinuous non-musical acoustic bursts)"
+            "Low-Amplitude Acoustic Pattern "
+            "(Experimental Transient Signal Heuristic)"
         )
 
         anomaly_flag = (
-            "Abnormal - Bilateral inspiratory fine crackles"
+            "Experimental Heuristic Flag - Low-amplitude acoustic signal"
         )
 
-        confidence = 0.87
-        severity = "Mild to Moderate"
+        confidence = 0.72
+        severity = "Heuristic Low-Signal Alert (Unvalidated)"
 
         impression = (
-            "Discontinuous acoustic bursts detected, "
-            "consistent with parenchymal lung involvement."
+            "Low-amplitude recording with sparse acoustic energy distribution. "
+            "Requires verified stethoscope capture and physician auscultation."
         )
 
         recommendation = (
-            "Recommend high-resolution chest imaging "
-            "and clinical correlation."
+            "Experimental acoustic signal metric only. Verify microphone placement and "
+            "correlate with clinical physical examination by a physician."
         )
 
     else:
 
         sound_type = (
-            "Vesicular Breath Sounds with "
-            "Intermittent Coarse Crackles"
+            "Low-to-Mid Frequency Acoustic Pattern "
+            "(Experimental Vesicular-Band Heuristic)"
         )
 
         anomaly_flag = (
-            "Borderline - Early inspiratory "
-            "coarse acoustic irregularity"
+            "Experimental Heuristic Baseline - Predominantly low/mid-band spectral energy"
         )
 
-        confidence = 0.84
-        severity = "Mild"
+        confidence = 0.75
+        severity = "Routine Heuristic Observation (Unvalidated)"
 
         impression = (
-            "Acoustic signal reveals predominantly normal "
-            "vesicular breath sounds with low-frequency "
-            "fluid movement."
+            "Acoustic signal energy is concentrated within lower respiratory frequency bands "
+            "under experimental DSP inspection. Requires clinical auscultation for medical evaluation."
         )
 
         recommendation = (
-            "Monitor acoustic symptoms during routine follow-up."
+            "Routine follow-up and clinical correlation by a qualified healthcare professional."
         )
 
     structured_findings = {
         "analysis_type": "Cardiopulmonary Audio Analysis",
+        "analysis_mode": "Experimental DSP Signal Heuristics (Model Not Loaded)",
+        "model_id": "none (fallback_heuristic)",
+        "inference_source": "fallback_heuristic",
+        "is_validated_clinical_model": False,
+        "audio_category": category_hint if category_hint != "Auto-Detect" else "Respiratory Audio (Heuristic Fallback)",
+        "icbhi_probabilities": {},
+        "audioset_respiratory_scores": {},
+        "limitations": "Neural respiratory audio models not loaded; experimental FFT/RMS heuristics only.",
         "audio_file": filename,
         "clinical_prompt": prompt_text,
-        "acoustic_features": {
-            "estimated_frequency_hz": round(freq_est, 1),
-            "relative_rms_amplitude": round(rms_val, 2),
-            "estimated_duration_sec": (
-                round(len(audio_bytes) / 32000, 2)
-                if len(audio_bytes) > 0
-                else 3.0
-            )
-        },
+        "acoustic_features": acoustic_features,
         "diagnostic_classification": {
             "sound_type": sound_type,
             "anomaly_status": anomaly_flag,
             "confidence_score": confidence,
+            "score_label": "Heuristic DSP Score (Unvalidated)",
             "severity_level": severity
         },
         "clinical_impression": impression,
@@ -563,12 +903,32 @@ def render_cardiopulmonary_audio():
 
 
     if not model_dict.get("available", True):
-
         st.warning(
             "Cardiopulmonary audio analysis is currently unavailable."
         )
-
         return
+
+    if model_dict.get("mode") == "local_ast":
+        st.success(
+            f"Local AI Models Ready: **`{model_dict.get('model_id')}`** (runs locally on CPU online & offline · 16 kHz resampled mono). "
+            "Focus: breathing sounds (inhalation/exhalation), lung auscultation (normal, wheeze, crackle), and cough pattern screening."
+        )
+    else:
+        st.warning(
+            f"Local respiratory audio models are not cached ({model_dict.get('error', 'cache missing')}). "
+            "Running in **Local DSP & Experimental Signal-Processing Heuristic** contingency mode."
+        )
+        if check_connectivity():
+            if st.button("Download Local Respiratory Audio Models (~658 MB)", key="btn_dl_audio_models"):
+                with st.spinner("Downloading AudioSet AST & ICBHI 2017 models into JIVA local cache..."):
+                    load_stetholm_model.clear()
+                    snap_ev, err_ev = ensure_hf_model_cached("audio_respiratory_events", allow_download=True)
+                    snap_ic, err_ic = ensure_hf_model_cached("audio_icbhi", allow_download=True)
+                    if snap_ev or snap_ic:
+                        st.success("Respiratory audio models cached and verified.")
+                        st.rerun()
+                    else:
+                        st.error(err_ev or err_ic or "Download failed.")
 
 
     # =====================================================
@@ -583,12 +943,24 @@ def render_cardiopulmonary_audio():
     with upload_col:
 
         st.markdown(
-            "### Upload Cardiopulmonary Audio (.wav)"
+            "### Upload Respiratory Audio (.wav, .mp3, .m4a)"
+        )
+
+        audio_category_choice = st.selectbox(
+            "Respiratory Recording Category:",
+            [
+                "Auto-Detect",
+                "Breathing Sounds (Inhalation / Exhalation)",
+                "Lung / Adventitious Sound (Wheeze / Crackle)",
+                "Cough Recording",
+            ],
+            index=0,
+            key="audio_category_select",
         )
 
 
         audio_file = st.file_uploader(
-            "Select an auscultation recording",
+            "Select a breathing, lung auscultation, or cough recording",
             type=[
                 "wav",
                 "mp3",
@@ -672,36 +1044,34 @@ def render_cardiopulmonary_audio():
                 try:
 
                     with st.spinner(
-                        "Processing acoustic recording..."
+                        "Running respiratory acoustic inference..."
                     ):
-
-                        time.sleep(1.0)
-
-
+                        raw_bytes = audio_file.getvalue()
                         findings = run_audio_analysis(
                             model_dict,
-                            audio_file.getvalue(),
+                            raw_bytes,
                             audio_file.name,
-                            prompt_text
+                            prompt_text,
+                            category_hint=audio_category_choice,
                         )
-
+                        samples, sr = decode_audio_samples(raw_bytes, audio_file.name)
+                        st.session_state["cardio_audio_samples"] = samples
+                        st.session_state["cardio_audio_sr"] = sr
 
                         st.session_state[
                             "cardio_audio_findings"
                         ] = findings
-
 
                         st.session_state.pop(
                             "pdf_audio_bytes",
                             None
                         )
 
-
-                except Exception:
-
-                    st.warning(
-                        "Cardiopulmonary audio analysis "
-                        "is currently unavailable."
+                except ValueError as val_err:
+                    st.error(f"Audio Format Error: {val_err}")
+                except Exception as exc:
+                    st.error(
+                        f"Audio processing failed: {exc}"
                     )
 
 
@@ -789,6 +1159,13 @@ def render_cardiopulmonary_audio():
 
 
         with result_col2:
+            is_real_audio_ai = bool(findings.get("is_validated_clinical_model", False))
+            audio_score_title = "Model Probability Score" if is_real_audio_ai else "Heuristic Signal Score"
+            audio_score_sub = (
+                f"Category: {findings.get('audio_category', 'Respiratory Audio')} · Source: {findings.get('inference_source', 'local_cached')}"
+                if is_real_audio_ai
+                else "Experimental DSP heuristic (not clinical probability)"
+            )
 
             st.html(
                 f"""
@@ -798,7 +1175,7 @@ def render_cardiopulmonary_audio():
                 ">
 
                     <div class="audio-card-label">
-                        Confidence
+                        {audio_score_title}
                     </div>
 
                     <div class="audio-value">
@@ -806,7 +1183,7 @@ def render_cardiopulmonary_audio():
                     </div>
 
                     <div class="audio-mini-label">
-                        Model confidence score
+                        {audio_score_sub}
                     </div>
 
                     <div style="height:1rem;"></div>
@@ -919,6 +1296,36 @@ def render_cardiopulmonary_audio():
             "<div style='height:1.25rem;'></div>"
         )
 
+        # Neural Probabilities Breakdown (when real AST / ICBHI inference ran)
+        icbhi_probs = findings.get("icbhi_probabilities") or {}
+        aset_scores = findings.get("audioset_respiratory_scores") or {}
+        if icbhi_probs or aset_scores:
+            prob_col1, prob_col2 = st.columns(2, gap="medium")
+            with prob_col1:
+                if icbhi_probs:
+                    st.markdown("#### ICBHI 2017 Lung Sound Probabilities (%)")
+                    st.bar_chart({k: round(float(v) * 100.0, 2) for k, v in icbhi_probs.items()})
+            with prob_col2:
+                if aset_scores:
+                    st.markdown("#### AudioSet Respiratory Event Scores (%)")
+                    top_events = dict(sorted(aset_scores.items(), key=lambda kv: kv[1], reverse=True)[:6])
+                    st.bar_chart({k: round(float(v) * 100.0, 2) for k, v in top_events.items()})
+            st.caption(findings.get("limitations", ""))
+
+        # =================================================
+        # WAVEFORM & STFT SPECTROGRAM
+        # =================================================
+        fig_audio = None
+        if "cardio_audio_samples" in st.session_state and "cardio_audio_sr" in st.session_state:
+            try:
+                fig_audio = plot_audio_waveform_spectrogram(
+                    st.session_state["cardio_audio_samples"],
+                    st.session_state["cardio_audio_sr"],
+                )
+                st.pyplot(fig_audio, use_container_width=True)
+                st.html("<div style='height:1.0rem;'></div>")
+            except Exception as plot_err:
+                st.caption(f"Could not render waveform/spectrogram: {plot_err}")
 
         # =================================================
         # CLINICAL FINDINGS
@@ -1022,7 +1429,9 @@ def render_cardiopulmonary_audio():
             "================================================================================\n\n"
             f"File/Input: {findings.get('audio_file', 'Uploaded Audio')}\n"
             + (f"Clinical Query: {findings.get('clinical_prompt')}\n" if findings.get("clinical_prompt") else "")
-            + "Analysis Mode: Automated Acoustic Classifier\n\n"
+            + f"Analysis Mode: {findings.get('analysis_mode', 'Respiratory Audio Analysis')}\n"
+            + f"Model ID / Source: {findings.get('model_id', 'N/A')} ({findings.get('inference_source', 'N/A')})\n"
+            + f"Audio Category: {findings.get('audio_category', 'N/A')}\n\n"
             "--------------------------------------------------------------------------------\n"
             "DIAGNOSTIC CLASSIFICATION RESULTS\n"
             "--------------------------------------------------------------------------------\n"
@@ -1093,7 +1502,7 @@ def render_cardiopulmonary_audio():
                     ):
                         pdf_data = generate_audio_report(
                             findings=findings,
-                            fig_audio=None
+                            fig_audio=fig_audio
                         )
 
                         if pdf_data:

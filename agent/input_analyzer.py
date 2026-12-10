@@ -231,6 +231,16 @@ class InputAnalyzer:
 
             df.columns = [str(c).strip() for c in df.columns]
 
+            if df.empty:
+                return ValidatedInput(
+                    modality=InputModality.VOC,
+                    source_name=file_name,
+                    file_bytes=file_bytes,
+                    file_path=file_path,
+                    is_valid=False,
+                    validation_message="VOC CSV file contains headers but no patient data rows."
+                )
+
             # Check required VOC biomarker columns
             missing_cols = [c for c in self.required_voc_features if c not in df.columns]
             matched_cols = [c for c in self.required_voc_features if c in df.columns]
@@ -250,13 +260,18 @@ class InputAnalyzer:
                     metadata={"missing_features": missing_cols, "matched_features": matched_cols}
                 )
 
-            # Check if values are numeric
+            # Check if values are numeric (allowing NaN for median imputation, rejecting strings/inf)
+            import math
             sample_row = df[self.required_voc_features].iloc[0]
             non_numeric = []
             for col in self.required_voc_features:
                 val = sample_row[col]
+                if pd.isna(val):
+                    continue
                 try:
-                    float(val)
+                    fval = float(val)
+                    if not math.isfinite(fval):
+                        non_numeric.append(col)
                 except (ValueError, TypeError):
                     non_numeric.append(col)
 

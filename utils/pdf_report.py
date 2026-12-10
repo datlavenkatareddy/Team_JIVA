@@ -1,3 +1,4 @@
+import html
 import io
 from datetime import datetime
 import numpy as np
@@ -13,7 +14,6 @@ from reportlab.platypus import (
     TableStyle,
     Image as RLImage,
     HRFlowable,
-    KeepTogether
 )
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
@@ -173,6 +173,13 @@ def pil_to_flowable(pil_img, max_width=320, max_height=260):
     except Exception:
         return None
 
+def _esc(val) -> str:
+    """Escapes XML/HTML characters safely for ReportLab Paragraph markup."""
+    if val is None:
+        return "N/A"
+    return html.escape(str(val), quote=False)
+
+
 def build_pdf_header(report_title: str, styles: dict) -> list:
     """Builds the standardized JIVA header banner."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -234,13 +241,13 @@ def generate_voc_report(
         result_data = [
             [
                 Paragraph("<b>Predicted Class:</b>", styles["th"]),
-                Paragraph(f"<b>{pred_class.upper()}</b>", styles["th"]),
+                Paragraph(f"<b>{_esc(str(pred_class).upper())}</b>", styles["th"]),
                 Paragraph("<b>Confidence Score:</b>", styles["th"]),
                 Paragraph(f"<b>{confidence_pct:.2f}%</b>", styles["th"])
             ],
             [
                 Paragraph("<b>Classifier Model:</b>", styles["th"]),
-                Paragraph(f"{classifier_name}", styles["td"]),
+                Paragraph(_esc(classifier_name), styles["td"]),
                 Paragraph("<b>Biomarkers Evaluated:</b>", styles["th"]),
                 Paragraph(f"{len(input_df.columns)} VOCs", styles["td"])
             ]
@@ -307,9 +314,9 @@ def generate_voc_report(
                 col2_name, col2_val_str = "", ""
                 
             table_rows.append([
-                Paragraph(col1_name, styles["td"]),
+                Paragraph(_esc(col1_name), styles["td"]),
                 Paragraph(f"{col1_val:.4f}", styles["td"]),
-                Paragraph(col2_name, styles["td"]),
+                Paragraph(_esc(col2_name), styles["td"]),
                 Paragraph(col2_val_str, styles["td"])
             ])
             
@@ -370,15 +377,15 @@ def generate_audio_report(findings: dict, fig_audio = None) -> bytes:
         diag_data = [
             [
                 Paragraph("<b>Sound Pattern:</b>", styles["th"]),
-                Paragraph(f"<b>{diag.get('sound_type', 'N/A')}</b>", styles["th"]),
-                Paragraph("<b>Confidence:</b>", styles["th"]),
+                Paragraph(f"<b>{_esc(diag.get('sound_type', 'N/A'))}</b>", styles["th"]),
+                Paragraph("<b>Heuristic Score:</b>", styles["th"]),
                 Paragraph(f"<b>{conf:.1f}%</b>", styles["th"])
             ],
             [
                 Paragraph("<b>Anomaly Status:</b>", styles["th"]),
-                Paragraph(f"{diag.get('anomaly_status', 'N/A')}", styles["td"]),
+                Paragraph(_esc(diag.get('anomaly_status', 'N/A')), styles["td"]),
                 Paragraph("<b>Severity Level:</b>", styles["th"]),
-                Paragraph(f"{diag.get('severity_level', 'N/A')}", styles["td"])
+                Paragraph(_esc(diag.get('severity_level', 'N/A')), styles["td"])
             ]
         ]
         diag_table = Table(diag_data, colWidths=[110, 170, 110, 150])
@@ -397,21 +404,21 @@ def generate_audio_report(findings: dict, fig_audio = None) -> bytes:
         meta_data = [
             [
                 Paragraph("<b>Recording File:</b>", styles["th"]),
-                Paragraph(f"{findings.get('audio_file', 'N/A')}", styles["td"]),
+                Paragraph(_esc(findings.get('audio_file', 'N/A')), styles["td"]),
                 Paragraph("<b>Duration (Est.):</b>", styles["th"]),
-                Paragraph(f"{acoustics.get('estimated_duration_sec', 'N/A')} s", styles["td"])
+                Paragraph(f"{_esc(acoustics.get('estimated_duration_sec', 'N/A'))} s", styles["td"])
             ],
             [
                 Paragraph("<b>Dominant Frequency:</b>", styles["th"]),
-                Paragraph(f"{acoustics.get('estimated_frequency_hz', 'N/A')} Hz", styles["td"]),
+                Paragraph(f"{_esc(acoustics.get('estimated_frequency_hz', 'N/A'))} Hz", styles["td"]),
                 Paragraph("<b>Relative Amplitude:</b>", styles["th"]),
-                Paragraph(f"{acoustics.get('relative_rms_amplitude', 'N/A')}", styles["td"])
+                Paragraph(_esc(acoustics.get('relative_rms_amplitude', 'N/A')), styles["td"])
             ]
         ]
         if "clinical_prompt" in findings and findings["clinical_prompt"]:
             meta_data.append([
                 Paragraph("<b>Clinical Query:</b>", styles["th"]),
-                Paragraph(f"{findings['clinical_prompt']}", styles["td"]),
+                Paragraph(_esc(findings['clinical_prompt']), styles["td"]),
                 Paragraph("", styles["th"]),
                 Paragraph("", styles["td"])
             ])
@@ -428,9 +435,9 @@ def generate_audio_report(findings: dict, fig_audio = None) -> bytes:
 
         # 3. Clinical Impression & Recommendation
         story.append(Paragraph("Clinical Observations & Findings", styles["h2"]))
-        story.append(Paragraph(f"<b>Impression:</b> {findings.get('clinical_impression', 'N/A')}", styles["body"]))
+        story.append(Paragraph(f"<b>Impression:</b> {_esc(findings.get('clinical_impression', 'N/A'))}", styles["body"]))
         story.append(Spacer(1, 6))
-        story.append(Paragraph(f"<b>Recommended Follow-up:</b> {findings.get('recommended_action', 'N/A')}", styles["body"]))
+        story.append(Paragraph(f"<b>Recommended Follow-up:</b> {_esc(findings.get('recommended_action', 'N/A'))}", styles["body"]))
         story.append(Spacer(1, 10))
 
         # 4. Waveform & Spectrogram Plot (if available)
@@ -476,15 +483,15 @@ def generate_xray_report(findings: dict, pil_image: Image.Image = None, filename
         diag_data = [
             [
                 Paragraph("<b>Primary Finding:</b>", styles["th"]),
-                Paragraph(f"<b>{findings.get('primary_diagnostic_finding', 'N/A')}</b>", styles["th"]),
-                Paragraph("<b>Confidence:</b>", styles["th"]),
+                Paragraph(f"<b>{_esc(findings.get('primary_diagnostic_finding', 'N/A'))}</b>", styles["th"]),
+                Paragraph("<b>Heuristic Score:</b>", styles["th"]),
                 Paragraph(f"<b>{conf:.1f}%</b>", styles["th"])
             ],
             [
                 Paragraph("<b>Risk Status:</b>", styles["th"]),
-                Paragraph(f"{cls_info.get('risk_assessment', 'N/A')}", styles["td"]),
+                Paragraph(_esc(cls_info.get('risk_assessment', 'N/A')), styles["td"]),
                 Paragraph("<b>Image File:</b>", styles["th"]),
-                Paragraph(f"{findings.get('image_file', filename)}", styles["td"])
+                Paragraph(_esc(findings.get('image_file', filename)), styles["td"])
             ]
         ]
         diag_table = Table(diag_data, colWidths=[110, 180, 100, 150])
@@ -502,14 +509,14 @@ def generate_xray_report(findings: dict, pil_image: Image.Image = None, filename
         story.append(Paragraph("Detailed Radiological Observations", styles["h2"]))
         obs_list = findings.get("detailed_observations", [])
         for obs in obs_list:
-            story.append(Paragraph(f"&bull; {obs}", styles["body"]))
+            story.append(Paragraph(f"&bull; {_esc(obs)}", styles["body"]))
             story.append(Spacer(1, 3))
         story.append(Spacer(1, 6))
 
         # 3. Clinical Impression & Recommendation
-        story.append(Paragraph(f"<b>Clinical Impression:</b> {findings.get('clinical_impression', 'N/A')}", styles["body"]))
+        story.append(Paragraph(f"<b>Clinical Impression:</b> {_esc(findings.get('clinical_impression', 'N/A'))}", styles["body"]))
         story.append(Spacer(1, 4))
-        story.append(Paragraph(f"<b>Recommended Follow-up:</b> {findings.get('recommended_followup', 'N/A')}", styles["body"]))
+        story.append(Paragraph(f"<b>Recommended Follow-up:</b> {_esc(findings.get('recommended_followup', 'N/A'))}", styles["body"]))
         story.append(Spacer(1, 10))
 
         # 4. Radiological Image Details & Preview
@@ -621,9 +628,9 @@ def generate_vital_signs_report(
 
         # 2. Clinical Impression & Action
         story.append(Paragraph("Clinical Observations & Advisory", styles["h2"]))
-        story.append(Paragraph(f"<b>Clinical Impression:</b> {findings.get('clinical_impression', 'N/A')}", styles["body"]))
+        story.append(Paragraph(f"<b>Clinical Impression:</b> {_esc(findings.get('clinical_impression', 'N/A'))}", styles["body"]))
         story.append(Spacer(1, 4))
-        story.append(Paragraph(f"<b>Recommended Action:</b> {findings.get('recommended_action', 'N/A')}", styles["body"]))
+        story.append(Paragraph(f"<b>Recommended Action:</b> {_esc(findings.get('recommended_action', 'N/A'))}", styles["body"]))
         story.append(Spacer(1, 8))
 
         # 3. Waveform Chart

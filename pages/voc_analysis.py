@@ -3,11 +3,13 @@ import numpy as np
 import streamlit as st
 from utils.model_loader import (
     load_classifier,
+    load_regressor,
     load_label_encoder,
     load_selected_features,
     load_preprocessing_pipeline,
     load_dataset,
-    load_classifier_metadata
+    load_classifier_metadata,
+    load_regressor_metadata,
 )
 from utils.helpers import (
     plot_class_probabilities,
@@ -27,6 +29,7 @@ def render_voc_analysis():
     )
 
     classifier = load_classifier()
+    regressor = load_regressor()
     label_encoder = load_label_encoder()
     selected_features = load_selected_features()
     prep_pipeline = load_preprocessing_pipeline()
@@ -35,6 +38,68 @@ def render_voc_analysis():
     if classifier is None or label_encoder is None or not selected_features:
         st.error("Model artifacts missing. Please ensure models directory contains all required .pkl files.")
         return
+
+    # Optional CSV Upload (loads first valid row into the 27-biomarker form)
+    st.markdown("#### Upload Patient VOC CSV (Optional)")
+    voc_csv_file = st.file_uploader(
+        "Upload a CSV file containing the 27 VOC biomarker columns:",
+        type=["csv", "tsv", "txt"],
+        key="voc_page_csv_uploader"
+    )
+    uploaded_row_vals = None
+    if voc_csv_file is not None:
+        try:
+            raw_bytes = voc_csv_file.getvalue()
+            if not raw_bytes or len(raw_bytes) == 0:
+                st.error("Uploaded CSV file is empty (0 bytes).")
+            else:
+                import io
+                try:
+                    up_df = pd.read_csv(io.BytesIO(raw_bytes), sep=None, engine="python")
+                except Exception:
+                    up_df = pd.read_csv(io.BytesIO(raw_bytes))
+                up_df.columns = [str(c).strip() for c in up_df.columns]
+                if up_df.empty:
+                    st.error("Uploaded CSV file contains no data rows.")
+                else:
+                    missing_cols = [c for c in selected_features if c not in up_df.columns]
+                    if missing_cols:
+                        st.error(
+                            f"CSV missing {len(missing_cols)} required VOC biomarker columns: "
+                            f"{', '.join(missing_cols[:5])}{'...' if len(missing_cols) > 5 else ''}"
+                        )
+                    else:
+                        row0 = up_df[selected_features].iloc[0]
+                        parsed_row = {}
+                        bad_cols = []
+                        nan_cols = []
+                        for feat in selected_features:
+                            val = row0[feat]
+                            if pd.isna(val):
+                                parsed_row[feat] = None
+                                nan_cols.append(feat)
+                            else:
+                                try:
+                                    fval = float(val)
+                                    if not np.isfinite(fval):
+                                        bad_cols.append(feat)
+                                    else:
+                                        parsed_row[feat] = fval
+                                except (ValueError, TypeError):
+                                    bad_cols.append(feat)
+                        if bad_cols:
+                            st.error(f"Invalid non-numeric values in columns: {', '.join(bad_cols[:5])}")
+                        else:
+                            uploaded_row_vals = parsed_row
+                            if nan_cols:
+                                st.warning(
+                                    f"Loaded CSV '{voc_csv_file.name}'. {len(nan_cols)} missing biomarker value(s) "
+                                    f"({', '.join(nan_cols[:4])}) will be imputed using dataset medians."
+                                )
+                            else:
+                                st.success(f"Loaded 27 VOC biomarker values from '{voc_csv_file.name}'.")
+        except Exception as csv_err:
+            st.error(f"Could not read VOC CSV file: {csv_err}")
 
     # Patient Profiles Presets
     st.markdown("#### Patient Profiles")
@@ -65,8 +130,21 @@ def render_voc_analysis():
         if not filtered.empty:
             sample_row = filtered.iloc[0]
             for feat in selected_features:
-                if feat in sample_row:
+                if feat in sample_row and not pd.isna(sample_row[feat]):
                     default_vals[feat] = float(sample_row[feat])
+    elif uploaded_row_vals is not None:
+        for feat in selected_features:
+            if uploaded_row_vals.get(feat) is not None:
+                default_vals[feat] = float(uploaded_row_vals[feat])
+            # Update widget state when a new CSV is uploaded so values reflect CSV immediately
+            if st.session_state.get("_last_voc_csv_name") != (voc_csv_file.name if voc_csv_file else None):
+                st.session_state[f"input_{feat}"] = float(default_vals.get(feat, 0.1))
+        if voc_csv_file is not None:
+            st.session_state["_last_voc_csv_name"] = voc_csv_file.name
+
+    if preset_choice:
+        for feat in selected_features:
+            st.session_state[f"input_{feat}"] = float(default_vals.get(feat, 0.1))
 
     st.markdown("<br>", unsafe_allow_html=True)
     st.markdown("#### VOC Biomarker Concentrations (ppm / ppb)")
@@ -138,12 +216,28 @@ def render_voc_analysis():
             predicted_class = str(label_encoder.classes_[predicted_idx])
             confidence_pct = float(probabilities[predicted_idx] * 100)
 
+            ch2o_predicted = None
+            reg_meta = {}
+            if regressor is not None:
+                try:
+                    reg_meta = load_regressor_metadata() or {}
+                    reg_feats = reg_meta.get("features") or [f for f in selected_features if f != "CH2O"]
+                    ch2o_predicted = float(regressor.predict(input_df[reg_feats])[0])
+                except Exception:
+                    ch2o_predicted = None
+
             st.session_state["latest_voc_result"] = {
                 "predicted_class": predicted_class,
                 "confidence_pct": confidence_pct,
                 "probabilities": probabilities.tolist(),
                 "classes": label_encoder.classes_.tolist(),
-                "input_df": input_df
+                "input_df": input_df,
+                "ch2o_predicted": ch2o_predicted,
+                "reg_meta": reg_meta,
+            }
+            st.session_state["last_voc_prediction"] = {
+                "predicted_class": predicted_class,
+                "confidence": f"{confidence_pct:.2f}%",
             }
             st.session_state.pop("pdf_voc_bytes", None)
 
@@ -186,6 +280,24 @@ def render_voc_analysis():
                 """,
                 unsafe_allow_html=True
             )
+
+            ch2o_pred = res.get("ch2o_predicted")
+            if ch2o_pred is not None:
+                reg_m = res.get("reg_meta") or {}
+                ch2o_actual = float(inp_df["CH2O"].iloc[0]) if "CH2O" in inp_df.columns else 0.0
+                st.markdown("<br>", unsafe_allow_html=True)
+                st.markdown(
+                    f"""
+                    <div class="metric-card">
+                        <div class="metric-label">MLP Regressor · Estimated CH2O</div>
+                        <div class="metric-value">{ch2o_pred:.4f}</div>
+                        <div style="font-size: 0.78rem; color: #475569; margin-top: 4px;">
+                            Input CH2O: {ch2o_actual:.4f} | Benchmark MAE: {reg_m.get('mae', 0.4356):.4f}
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True
+                )
 
         with c2:
             st.markdown("##### Class Probability Distribution")

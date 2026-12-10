@@ -5,7 +5,6 @@ expert multi-linguistic knowledge-base grounding, cached resource loading,
 and real-time voice microphone input across multiple languages.
 """
 
-import os
 import io
 import re
 import streamlit as st
@@ -14,8 +13,8 @@ import speech_recognition as sr
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from utils.helpers import check_connectivity
+from utils.hf_client import get_hf_token, has_hf_token, query_hosted_chat_llm
 from components.jiva_knowledge import (
-    PROJECT_KNOWLEDGE_BASE,
     SYSTEM_INSTRUCTIONS,
     OUT_OF_SCOPE_RESPONSE,
     SUPPORTED_LANGUAGES,
@@ -64,8 +63,20 @@ PROJECT_KEYWORDS = {
     "xray", "x-ray", "radiograph", "radiographs", "radiological", "radiology",
     "imaging", "chest", "parenchymal", "opacity", "opacities", "consolidation",
     "infiltrate", "costophrenic", "cardiothoracic",
+    # Video rPPG & PhysFormer
+    "rppg", "physformer", "video", "vital", "vitals", "heart", "bpm", "snr",
+    "hemodynamic", "hemodynamics", "photoplethysmography", "webcam", "camera",
+    "roi", "welch", "psd", "hr",
+    # Agent Orchestration & Laya
+    "agent", "orchestration", "orchestrator", "laya", "router", "routing",
+    "adapter", "adapters", "multimodal", "modality", "modalities",
+    "aggregation", "aggregator", "provenance", "demo", "benchmark",
+    # Error handling, failures, offline mode
+    "fail", "fails", "failed", "failure", "error", "errors", "unavailable",
+    "missing", "corrupt", "corrupted", "offline", "online", "connectivity",
+    "login", "auth", "authentication", "four", "4",
     # Reports & Downloads
-    "report", "reports", "pdf", "download", "export", "generate",
+    "report", "reports", "pdf", "docx", "html", "json", "txt", "download", "export", "generate",
 }
 
 # Explicit out-of-scope regex patterns that must be rejected immediately
@@ -290,8 +301,8 @@ def load_jiva_chatbot_model():
     Loads model and tokenizer once per Streamlit server session.
     Fails safely without exposing credentials or internal traces.
     """
-    hf_token = st.secrets.get("HF_TOKEN", os.getenv("HF_TOKEN"))
-    if not hf_token or not str(hf_token).strip() or "your_huggingface_token_here" in str(hf_token):
+    hf_token = get_hf_token()
+    if not hf_token:
         raise RuntimeError("HF_TOKEN credential is not configured.")
 
     local_files_only = not check_connectivity()
@@ -324,17 +335,66 @@ def load_jiva_chatbot_model():
 def generate_jiva_response(user_query: str, recent_messages: list = None, lang_code: str = "en-US") -> str:
     """
     Executes full Ask JIVA pipeline with robust fallback:
-    1. Pre-generation domain guard (rejects off-topic queries immediately with exact fallback).
-    2. Attempts neural model generation if CUDA is present or sufficient host RAM (>= 6GB) exists.
-    3. If neural model is unavailable or hardware-constrained, seamlessly routes to the
+    1. Rejects empty input or excessively long prompts safely.
+    2. Pre-generation domain guard (rejects off-topic queries immediately with exact fallback).
+    3. Attempts neural model generation if CUDA is present or sufficient host RAM (>= 6GB) exists.
+    4. If neural model is unavailable or hardware-constrained, seamlessly routes to the
        comprehensive, multi-linguistic JIVA Knowledge Base engine.
-    Never shows 'Ask JIVA is currently unavailable' for valid project inquiries.
     """
+    if not user_query or not user_query.strip():
+        return "Please enter a question about JIVA's screening modalities, agent workflow, reports, or limitations."
+
+    bounded_query = user_query.strip()[:2000]
+
     # Step 1: Pre-generation domain guard
-    if not is_project_query(user_query, recent_messages):
+    if not is_project_query(bounded_query, recent_messages):
+        st.session_state["jiva_chat_last_source"] = "Guardrail (Out-of-Scope Rejection)"
         return OUT_OF_SCOPE_RESPONSE
 
-    # Step 2: Check if host hardware can safely accommodate 2.9B parameter neural model
+    # Build verified active session enrichment (never fabricates missing results)
+    session_enrichment = ""
+    active_voc = st.session_state.get("latest_voc_result") or st.session_state.get("last_voc_prediction")
+    if active_voc and isinstance(active_voc, dict):
+        pred_class = active_voc.get("predicted_class", "")
+        confidence = active_voc.get("confidence_pct", active_voc.get("confidence", ""))
+        if pred_class:
+            session_enrichment += f"\nCurrent Active VOC Result: Predicted Class: {pred_class}, Confidence: {confidence}."
+
+    active_audio = st.session_state.get("cardio_audio_findings")
+    if active_audio and isinstance(active_audio, dict):
+        a_diag = active_audio.get("diagnostic_classification", {})
+        session_enrichment += (
+            f"\nCurrent Active Respiratory Audio Result: {a_diag.get('sound_type', 'Unknown')} "
+            f"({active_audio.get('audio_category', 'Audio')}, mode={active_audio.get('analysis_mode', 'Unknown')})."
+        )
+
+    active_xray = st.session_state.get("xray_analysis_findings")
+    if active_xray and isinstance(active_xray, dict):
+        x_cls = active_xray.get("classification", {})
+        session_enrichment += (
+            f"\nCurrent Active Chest X-ray Result: {active_xray.get('primary_diagnostic_finding', 'Unknown')} "
+            f"(prob/score={x_cls.get('confidence_score', 'N/A')}, mode={active_xray.get('analysis_mode', 'Unknown')})."
+        )
+
+    active_vitals = st.session_state.get("vital_signs_findings")
+    if active_vitals and isinstance(active_vitals, dict):
+        hr = active_vitals.get("heart_rate")
+        if hr is not None:
+            session_enrichment += f"\nCurrent Active Video rPPG Result: Heart Rate {hr} BPM ({active_vitals.get('signal_quality', 'Unknown')})."
+
+    effective_system = SYSTEM_INSTRUCTIONS + (f"\n{session_enrichment}" if session_enrichment else "")
+
+    # Step 2a: Online Hosted HF Router LLM (when online, HF_TOKEN configured, and enabled)
+    if check_connectivity() and has_hf_token():
+        hosted_reply, _ = query_hosted_chat_llm(
+            prompt=bounded_query,
+            system_prompt=effective_system,
+        )
+        if hosted_reply and is_valid_response(hosted_reply) and len(hosted_reply) > 20:
+            st.session_state["jiva_chat_last_source"] = "Online Hosted LLM (Hugging Face Router)"
+            return hosted_reply
+
+    # Step 2b: Check if host hardware can safely accommodate local 2.9B parameter neural model
     can_run_model = False
     try:
         import psutil
@@ -355,19 +415,9 @@ def generate_jiva_response(user_query: str, recent_messages: list = None, lang_c
                     if role in ["user", "assistant"] and content:
                         bounded_history.append({"role": role, "content": content})
 
-            session_enrichment = ""
-            active_voc = st.session_state.get("last_voc_prediction")
-            if active_voc and isinstance(active_voc, dict):
-                pred_class = active_voc.get("predicted_class", "")
-                confidence = active_voc.get("confidence", "")
-                if pred_class:
-                    session_enrichment += f"\nCurrent Active VOC Result: Predicted Class: {pred_class}, Confidence: {confidence}."
-
-            effective_system = SYSTEM_INSTRUCTIONS + (f"\n{session_enrichment}" if session_enrichment else "")
-
             conversation = [{"role": "system", "content": effective_system}]
             conversation.extend(bounded_history)
-            conversation.append({"role": "user", "content": user_query})
+            conversation.append({"role": "user", "content": bounded_query})
 
             prompt_text = tokenizer.apply_chat_template(
                 conversation,
@@ -397,18 +447,54 @@ def generate_jiva_response(user_query: str, recent_messages: list = None, lang_c
             response = tokenizer.decode(generated_tokens, skip_special_tokens=True).strip()
 
             if is_valid_response(response) and len(response) > 20:
+                st.session_state["jiva_chat_last_source"] = "Local LLM (Param-1-2.9B-Instruct)"
                 return response
         except Exception:
             pass
 
-    # Step 3: Seamless expert knowledge-grounded response engine
-    return get_knowledge_response(user_query, recent_messages, lang_code=lang_code)
+    # Step 3: Seamless expert knowledge-grounded response engine (Offline Retrieval + Session Context)
+    st.session_state["jiva_chat_last_source"] = "Local Offline Knowledge Base + Active Session Context (Non-LLM Retrieval)"
+    return get_knowledge_response(bounded_query, recent_messages, lang_code=lang_code)
 
 
+def _submit_chat_prompt(prompt: str, lang_code: str, scroll_on_submit: bool = False) -> None:
+    """Appends a user message, generates the Ask JIVA reply safely, and stores history."""
+    cleaned = prompt.strip()
+    if not cleaned:
+        return
+    st.session_state.jiva_chat_messages.append({"role": "user", "content": cleaned})
+    with st.spinner("Analyzing JIVA knowledge base..."):
+        reply = generate_jiva_response(
+            cleaned,
+            st.session_state.jiva_chat_messages[:-1],
+            lang_code=lang_code,
+        )
+    st.session_state.jiva_chat_messages.append({"role": "assistant", "content": reply})
+    if scroll_on_submit:
+        st.session_state["scroll_to_ask_jiva"] = True
 
-def render_chatbot():
+
+def render_ask_jiva_page():
+    """Renders the dedicated Ask JIVA conversational assistant page (?page=ask)."""
+    st.html(
+        """
+        <div style="margin-bottom: 1.5rem;">
+            <h2 style="font-size: 2.2rem; font-weight: 800; color: #252525; margin-bottom: 0.4rem; letter-spacing: -0.03em;">
+                Ask JIVA
+            </h2>
+            <p style="color: #60707A; font-size: 1.05rem; margin: 0;">
+                Project-grounded conversational assistant covering all four screening modalities, Laya agent orchestration,
+                model metrics, explainability, offline mode, and clinical safety limitations.
+            </p>
+        </div>
+        """
+    )
+    render_chatbot(key_prefix="ask_page", scroll_on_submit=False)
+
+
+def render_chatbot(key_prefix: str = "ask", scroll_on_submit: bool = False):
     """
-    Renders the Ask JIVA chatbot in the Home page.
+    Renders the Ask JIVA chatbot component.
     Includes multi-linguistic language selector and real-time voice microphone input.
     Preserves Sarvam-style light layout, topic buttons, and session-state isolation.
     """
@@ -419,13 +505,13 @@ def render_chatbot():
                 "role": "assistant",
                 "content": (
                     "Hello. I am the JIVA AI Assistant.\n\n"
-                    "You can ask me questions using text or your **Microphone 🎤** in multiple languages:\n"
-                    "- **VOC Analysis**: 27 breath biomarker measurements and metabolic patterns\n"
-                    "- **Cardiopulmonary Audio**: Auscultation sound analysis and StethoLM reasoning\n"
-                    "- **Chest X-ray Inspection**: Radiological screening for pulmonary abnormalities\n"
-                    "- **Model Performance**: Accuracy (80.2%), F1 (0.72), Cancer Recall (90.6%)\n"
-                    "- **SHAP / XAI**: Feature explainability for patient predictions\n"
-                    "- **Diagnostic Reports**: Downloadable in-memory PDF summaries"
+                    "You can ask me questions using text or your **Microphone** in multiple languages:\n"
+                    "- **VOC Analysis**: 27 breath biomarker measurements and Bagging + MLP models\n"
+                    "- **Cardiopulmonary Audio**: Waveform/STFT visualization and experimental acoustic heuristics\n"
+                    "- **Chest X-ray Inspection**: Radiograph preview, pixel metrics, and triage inspection\n"
+                    "- **Video rPPG (PhysFormer)**: Spatio-temporal ViT heart-rate and SNR estimation\n"
+                    "- **JIVA Agent**: Laya typed decision routing and multimodal orchestration\n"
+                    "- **Diagnostic Reports**: PDF, DOCX, HTML, and JSON exports"
                 )
             }
         ]
@@ -443,66 +529,69 @@ def render_chatbot():
     with chat_left:
         st.markdown("##### Topic Options")
 
-        if st.button("Understanding VOC Results", use_container_width=True, key="topic_voc"):
-            user_msg = "Explain VOC analysis and biomarker patterns."
-            st.session_state.jiva_chat_messages.append({"role": "user", "content": user_msg})
-            reply = generate_jiva_response(user_msg, st.session_state.jiva_chat_messages[:-1], lang_code=current_lang)
-            st.session_state.jiva_chat_messages.append({"role": "assistant", "content": reply})
+        if st.button("Four Screening Modalities", use_container_width=True, key=f"{key_prefix}_topic_modalities"):
+            _submit_chat_prompt("What are the four screening modalities in JIVA?", current_lang, scroll_on_submit)
             st.rerun()
 
-        if st.button("Audio Analysis", use_container_width=True, key="topic_audio"):
-            user_msg = "How does Cardiopulmonary Audio analysis work?"
-            st.session_state.jiva_chat_messages.append({"role": "user", "content": user_msg})
-            reply = generate_jiva_response(user_msg, st.session_state.jiva_chat_messages[:-1], lang_code=current_lang)
-            st.session_state.jiva_chat_messages.append({"role": "assistant", "content": reply})
+        if st.button("Understanding VOC Results", use_container_width=True, key=f"{key_prefix}_topic_voc"):
+            _submit_chat_prompt("Explain VOC analysis and biomarker patterns.", current_lang, scroll_on_submit)
             st.rerun()
 
-        if st.button("X-ray Analysis", use_container_width=True, key="topic_xray"):
-            user_msg = "Explain the X-ray analysis pipeline."
-            st.session_state.jiva_chat_messages.append({"role": "user", "content": user_msg})
-            reply = generate_jiva_response(user_msg, st.session_state.jiva_chat_messages[:-1], lang_code=current_lang)
-            st.session_state.jiva_chat_messages.append({"role": "assistant", "content": reply})
+        if st.button("Video rPPG & PhysFormer", use_container_width=True, key=f"{key_prefix}_topic_video"):
+            _submit_chat_prompt("What is rPPG and how does PhysFormer work?", current_lang, scroll_on_submit)
             st.rerun()
 
-        if st.button("Model Performance", use_container_width=True, key="topic_perf"):
-            user_msg = "What are the model performance metrics?"
-            st.session_state.jiva_chat_messages.append({"role": "user", "content": user_msg})
-            reply = generate_jiva_response(user_msg, st.session_state.jiva_chat_messages[:-1], lang_code=current_lang)
-            st.session_state.jiva_chat_messages.append({"role": "assistant", "content": reply})
+        if st.button("Agent Orchestration (Laya)", use_container_width=True, key=f"{key_prefix}_topic_agent"):
+            _submit_chat_prompt("How does JIVA Agent orchestration work with Laya?", current_lang, scroll_on_submit)
             st.rerun()
 
-        if st.button("Explainability", use_container_width=True, key="topic_shap"):
-            user_msg = "How does SHAP explainability work?"
-            st.session_state.jiva_chat_messages.append({"role": "user", "content": user_msg})
-            reply = generate_jiva_response(user_msg, st.session_state.jiva_chat_messages[:-1], lang_code=current_lang)
-            st.session_state.jiva_chat_messages.append({"role": "assistant", "content": reply})
+        if st.button("Audio & X-ray Limitations", use_container_width=True, key=f"{key_prefix}_topic_audio_xray"):
+            _submit_chat_prompt("What are the capabilities and limitations of Audio, X-ray, and JIVA overall?", current_lang, scroll_on_submit)
+            st.rerun()
+
+        if st.button("Model Performance & SHAP", use_container_width=True, key=f"{key_prefix}_topic_perf"):
+            _submit_chat_prompt("What are the model performance metrics and how does SHAP explainability work?", current_lang, scroll_on_submit)
             st.rerun()
 
         st.markdown("<hr style='margin: 1.2rem 0; border-color: #e8e8e8;'>", unsafe_allow_html=True)
-        st.markdown("##### 🌐 Language / భాష")
+        st.markdown("##### Language")
 
         lang_display_options = [f"{SUPPORTED_LANGUAGES[k]['flag']} {SUPPORTED_LANGUAGES[k]['label']}" for k in lang_keys]
         chosen_lang_str = st.selectbox(
             "Language",
             options=lang_display_options,
             index=selected_lang_idx,
-            key="jiva_lang_selector",
+            key=f"{key_prefix}_lang_selector",
             label_visibility="collapsed"
         )
         new_lang_code = lang_keys[lang_display_options.index(chosen_lang_str)]
         if new_lang_code != st.session_state["jiva_chat_lang"]:
             st.session_state["jiva_chat_lang"] = new_lang_code
+            if scroll_on_submit:
+                st.session_state["scroll_to_ask_jiva"] = True
             st.rerun()
 
         st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("Clear Chat", use_container_width=True, key="clear_chat_history"):
+        if st.button("Clear Chat", use_container_width=True, key=f"{key_prefix}_clear_chat"):
             st.session_state.jiva_chat_messages = []
+            if scroll_on_submit:
+                st.session_state["scroll_to_ask_jiva"] = True
             st.rerun()
 
     with chat_main:
         active_lang_meta = SUPPORTED_LANGUAGES.get(st.session_state["jiva_chat_lang"], SUPPORTED_LANGUAGES["en-US"])
         active_lang_code = st.session_state["jiva_chat_lang"]
         active_lang_name = active_lang_meta["name"]
+
+        chat_mode_caption = st.session_state.get(
+            "jiva_chat_last_source",
+            (
+                "Online Hosted LLM Ready (Hugging Face Router)"
+                if (check_connectivity() and has_hf_token())
+                else "Offline Mode: Local Curated Knowledge Retrieval + Session Context (Not an LLM)"
+            ),
+        )
+        st.caption(f"Assistant Mode: {chat_mode_caption}")
 
         chat_container = st.container()
         with chat_container:
@@ -513,12 +602,12 @@ def render_chatbot():
         # Voice Microphone Input Section
         st.markdown(
             f"""
-            <div style="background: #ffffff; border: 1px solid #e8e8e8; border-radius: 12px; padding: 10px 14px; margin-top: 1rem; margin-bottom: 0.8rem; display: flex; align-items: center; justify-content: space-between;">
+            <div style="background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 10px 14px; margin-top: 1rem; margin-bottom: 0.8rem; display: flex; align-items: center; justify-content: space-between;">
                 <div style="display: flex; align-items: center; gap: 8px;">
                     <span style="font-size: 1.2rem;">🎤</span>
-                    <span style="font-weight: 600; font-size: 0.95rem; color: #252525;">Voice Microphone ({active_lang_meta['flag']} {active_lang_meta['label']})</span>
+                    <span style="font-weight: 600; font-size: 0.95rem; color: #1E293B;">Voice Microphone ({active_lang_meta['flag']} {active_lang_meta['label']})</span>
                 </div>
-                <span style="font-size: 0.82rem; color: #707070;">Speak or record your question below</span>
+                <span style="font-size: 0.82rem; color: #475569;">Speak or record your question below</span>
             </div>
             """,
             unsafe_allow_html=True
@@ -531,7 +620,7 @@ def render_chatbot():
                     <span id="mic-icon">🎤</span>
                     <span id="mic-label">Live Mic: Speak in {active_lang_name}</span>
                 </button>
-                <div id="mic-transcript" style="font-size: 12px; color: #555; background: #f4fbfd; border: 1px solid #cfeaf6; padding: 6px 12px; border-radius: 6px; display: none; flex-grow: 1;"></div>
+                <div id="mic-transcript" style="font-size: 12px; color: #1E293B; background: #f4fbfd; border: 1px solid #93c5fd; padding: 6px 12px; border-radius: 6px; display: none; flex-grow: 1;"></div>
             </div>
             <script>
                 var recognizing = false;
@@ -603,10 +692,9 @@ def render_chatbot():
 
         audio_clip = st.audio_input(
             f"Record voice query ({active_lang_name})",
-            key="jiva_audio_mic_input",
+            key=f"{key_prefix}_audio_mic_input",
             label_visibility="collapsed"
         )
-
 
         if audio_clip is not None:
             audio_bytes = audio_clip.read()
@@ -619,31 +707,25 @@ def render_chatbot():
                 if transcribed and transcribed.strip():
                     voice_user_msg = f"🎤 [{active_lang_name}]: {transcribed.strip()}"
                     st.session_state.jiva_chat_messages.append({"role": "user", "content": voice_user_msg})
-
-                    reply = generate_jiva_response(
-                        transcribed.strip(),
-                        st.session_state.jiva_chat_messages[:-1],
-                        lang_code=active_lang_code
-                    )
-
+                    with st.spinner("Generating response..."):
+                        reply = generate_jiva_response(
+                            transcribed.strip(),
+                            st.session_state.jiva_chat_messages[:-1],
+                            lang_code=active_lang_code
+                        )
                     st.session_state.jiva_chat_messages.append({"role": "assistant", "content": reply})
+                    if scroll_on_submit:
+                        st.session_state["scroll_to_ask_jiva"] = True
                     st.rerun()
                 else:
-                    st.info(f"Could not clearly transcribe the audio in {active_lang_name}. Please try speaking clearly or type your question below.")
+                    st.info(f"Could not clearly transcribe the audio in {active_lang_name}. Check internet connectivity for Google Speech API or type your question below.")
 
         # Text Chat Input
         placeholder_text = f"Ask JIVA in {active_lang_name} or English..."
-        if user_input := st.chat_input(placeholder_text):
-            st.session_state.jiva_chat_messages.append({"role": "user", "content": user_input})
-            with st.chat_message("user"):
-                st.markdown(user_input)
-
-            bot_reply = generate_jiva_response(
-                user_input,
-                st.session_state.jiva_chat_messages[:-1],
-                lang_code=active_lang_code
-            )
-
-            st.session_state.jiva_chat_messages.append({"role": "assistant", "content": bot_reply})
-            with st.chat_message("assistant"):
-                st.markdown(bot_reply)
+        user_input = st.chat_input(placeholder_text, key=f"{key_prefix}_chat_input")
+        if user_input is not None:
+            if not user_input.strip():
+                st.warning("Please enter a non-empty question.")
+            else:
+                _submit_chat_prompt(user_input, active_lang_code, scroll_on_submit)
+                st.rerun()

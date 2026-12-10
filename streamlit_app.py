@@ -62,12 +62,11 @@ page_map = {
     "xray": "X-ray Analysis",
     "video": "Video Analysis",
     "agent": "JIVA Agent",
-    "ask": "Home"
+    "ask": "Ask JIVA"
 }
 
 if page_param == "ask" or ask_param == "1":
-    st.session_state["current_page"] = "Home"
-    st.session_state["scroll_to_ask_jiva"] = True
+    st.session_state["current_page"] = "Ask JIVA"
 elif page_param in page_map:
     st.session_state["current_page"] = page_map[page_param]
 
@@ -80,13 +79,16 @@ reverse_page_map = {
     "Audio Analysis": "audio",
     "X-ray Analysis": "xray",
     "Video Analysis": "video",
-    "JIVA Agent": "agent"
+    "JIVA Agent": "agent",
+    "Ask JIVA": "ask"
 }
 
 if current in reverse_page_map:
-    expected_param = "ask" if (current == "Home" and (page_param == "ask" or ask_param == "1")) else reverse_page_map[current]
+    expected_param = reverse_page_map[current]
     if st.query_params.get("page") != expected_param:
         st.query_params["page"] = expected_param
+    if current != "Ask JIVA" and "ask" in st.query_params:
+        st.query_params.pop("ask", None)
 
 
 # Streamlit buttons keep navigation on the active websocket session. Plain
@@ -108,13 +110,9 @@ with st.container(key="jiva-nav"):
     for col, (label, page_key) in zip(nav_columns[1:-1], nav_items):
         with col:
             if st.button(label, key=f"nav_{page_key}", use_container_width=True):
-                st.session_state["current_page"] = "Home" if page_key == "ask" else page_map[page_key]
+                st.session_state["current_page"] = page_map[page_key]
                 st.query_params["page"] = page_key
-                if page_key == "ask":
-                    st.query_params["ask"] = "1"
-                    st.session_state["scroll_to_ask_jiva"] = True
-                else:
-                    st.query_params.pop("ask", None)
+                st.query_params.pop("ask", None)
                 st.rerun()
     with nav_columns[-1]:
         if st.button("Logout", key="nav_logout", use_container_width=True):
@@ -150,6 +148,10 @@ elif current == "Video Analysis":
 elif current == "JIVA Agent":
     from pages.agent_page import render_agent_page
     render_agent_page()
+
+elif current == "Ask JIVA":
+    from components.chatbot import render_ask_jiva_page
+    render_ask_jiva_page()
 
 # elif current == "Performance":
 #     from pages.model_performance import render_model_performance

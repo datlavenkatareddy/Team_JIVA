@@ -1,70 +1,76 @@
 import os
-import time
 import numpy as np
 from PIL import Image
 import streamlit as st
 from utils.pdf_report import generate_xray_report
 from utils.helpers import check_connectivity
+from utils.hf_client import get_endpoint_config, get_hf_token, has_hf_token, query_medgemma_xray_endpoint
+from utils.model_manager import ensure_hf_model_cached
 
 
 def get_hf_token_internal():
-    return st.secrets.get(
-        "HF_TOKEN",
-        os.getenv("HF_TOKEN")
-    )
+    return get_hf_token()
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
 def load_xray_vision_model():
-    token = get_hf_token_internal()
-    local_files_only = not check_connectivity()
-
-    if token:
-        os.environ["HF_TOKEN"] = token
-
-    model_name = "google/medgemma-4b-it"
-
-    try:
-        import torch
-        from transformers import AutoProcessor, AutoModelForVision2Seq
-
-        processor = AutoProcessor.from_pretrained(
-            model_name,
-            token=token,
-            trust_remote_code=True,
-            local_files_only=local_files_only
-        )
-
-        model = AutoModelForVision2Seq.from_pretrained(
-            model_name,
-            token=token,
-            torch_dtype=(
-                torch.float16
-                if torch.cuda.is_available()
-                else torch.float32
-            ),
-            device_map=(
-                "auto"
-                if torch.cuda.is_available()
-                else None
-            ),
-            trust_remote_code=True,
-            local_files_only=local_files_only
-        )
-
-        return {
-            "processor": processor,
-            "model": model,
-            "mode": "native",
-            "available": True
-        }
-
-    except Exception:
+    """
+    Loads the locally cached ConvNeXt-V2 Chest X-ray classifier (`kiselyovd/chest-xray-classifier`,
+    106.3 MB, MIT license). Downloads automatically on first launch only if online and missing.
+    Never requires an HF token for cached local CPU inference.
+    """
+    allow_dl = check_connectivity() and os.getenv("HF_HUB_OFFLINE", "").strip() != "1"
+    snap_path, err = ensure_hf_model_cached("xray_convnext", allow_download=allow_dl)
+    if snap_path is None:
         return {
             "processor": None,
             "model": None,
             "mode": "fallback",
-            "available": True
+            "model_id": "none",
+            "inference_source": "fallback_heuristic",
+            "available": True,
+            "error": err or "Local X-ray model not cached.",
+        }
+
+    try:
+        import json
+        from transformers import AutoModelForImageClassification, ConvNextImageProcessor
+
+        preproc_cfg = {}
+        preproc_file = snap_path / "preprocessor_config.json"
+        if preproc_file.exists():
+            preproc_cfg = json.loads(preproc_file.read_text(encoding="utf-8"))
+
+        processor = ConvNextImageProcessor(
+            do_resize=bool(preproc_cfg.get("do_resize", True)),
+            size=preproc_cfg.get("size", {"shortest_edge": 224}),
+            crop_pct=float(preproc_cfg.get("crop_pct", 0.875)),
+            do_rescale=bool(preproc_cfg.get("do_rescale", True)),
+            rescale_factor=float(preproc_cfg.get("rescale_factor", 1.0 / 255.0)),
+            do_normalize=bool(preproc_cfg.get("do_normalize", True)),
+            image_mean=preproc_cfg.get("image_mean", [0.485, 0.456, 0.406]),
+            image_std=preproc_cfg.get("image_std", [0.229, 0.224, 0.225]),
+        )
+        model = AutoModelForImageClassification.from_pretrained(str(snap_path), local_files_only=True)
+        model.eval()
+        return {
+            "processor": processor,
+            "model": model,
+            "mode": "local_convnextv2",
+            "model_id": "kiselyovd/chest-xray-classifier",
+            "inference_source": "local_cached",
+            "available": True,
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "processor": None,
+            "model": None,
+            "mode": "fallback",
+            "model_id": "none",
+            "inference_source": "fallback_heuristic",
+            "available": True,
+            "error": f"Failed to load cached ConvNeXt-V2 X-ray model: {exc}",
         }
 
 
@@ -72,17 +78,141 @@ def run_xray_analysis(
     model_dict,
     pil_image,
     filename,
-    prompt_text
+    prompt_text,
+    allow_external_medgemma: bool = False,
 ):
+    if pil_image is None or pil_image.width < 32 or pil_image.height < 32:
+        raise ValueError("Uploaded radiograph must be a valid image with resolution >= 32x32 px.")
+
     img_gray = pil_image.convert("L")
     img_arr = np.array(img_gray)
-
     mean_intensity = float(np.mean(img_arr))
     std_intensity = float(np.std(img_arr))
+    aspect_ratio = float(pil_image.width / max(1, pil_image.height))
 
-    aspect_ratio = float(
-        pil_image.width / max(1, pil_image.height)
-    )
+    radiological_metrics = {
+        "mean_pixel_intensity": round(mean_intensity, 2),
+        "intensity_std_dev": round(std_intensity, 2),
+        "aspect_ratio": round(aspect_ratio, 2),
+    }
+
+    medgemma_notes = None
+    medgemma_error = None
+    if allow_external_medgemma and check_connectivity():
+        mg_res, mg_err = query_medgemma_xray_endpoint(pil_image, prompt_text)
+        if mg_res is not None:
+            medgemma_notes = mg_res.get("raw_response")
+        else:
+            medgemma_error = mg_err
+
+    model = model_dict.get("model") if isinstance(model_dict, dict) else None
+    processor = model_dict.get("processor") if isinstance(model_dict, dict) else None
+
+    # Primary Path: Genuine local neural network inference (ConvNeXt-V2)
+    if model is not None and processor is not None:
+        import torch
+
+        rgb_image = pil_image.convert("RGB")
+        inputs = processor(images=rgb_image, return_tensors="pt")
+        with torch.no_grad():
+            logits = model(**inputs).logits
+            probs_tensor = torch.softmax(logits, dim=-1)[0]
+
+        id2label = getattr(model.config, "id2label", {0: "bacterial_pneumonia", 1: "normal", 2: "viral_pneumonia"})
+        class_probs: dict[str, float] = {}
+        for idx in range(len(probs_tensor)):
+            raw_lbl = str(id2label.get(idx, id2label.get(str(idx), f"class_{idx}")))
+            class_probs[raw_lbl] = round(float(probs_tensor[idx].item()), 4)
+
+        top_label = max(class_probs, key=class_probs.get)
+        confidence = float(class_probs[top_label])
+
+        label_display_map = {
+            "normal": (
+                "No Pneumonia Pattern Detected / Unremarkable Radiograph Fields",
+                "Low Suspicion (Pneumonia Classifier: Normal)",
+                "ConvNeXt-V2 radiograph classifier predicted 'normal' pattern without focal bacterial or viral pneumonia features.",
+                "Routine follow-up and physician/radiologist review as clinically indicated.",
+                [
+                    f"ConvNeXt-V2 class probabilities: normal {class_probs.get('normal', 0)*100:.1f}%, bacterial_pneumonia {class_probs.get('bacterial_pneumonia', 0)*100:.1f}%, viral_pneumonia {class_probs.get('viral_pneumonia', 0)*100:.1f}%",
+                    "Radiograph dimensions & luminance telemetry recorded alongside neural inference",
+                    "Limitations: Trained on pediatric pneumonia datasets (3 classes); does NOT screen for nodules, tumors, TB, or pneumothorax",
+                ],
+            ),
+            "bacterial_pneumonia": (
+                "Bacterial Pneumonia Opacity Pattern (Suspicious Pulmonary Infiltrate)",
+                "Moderate-High Suspicion (Pneumonia Classifier: Bacterial Pattern)",
+                "ConvNeXt-V2 radiograph classifier identified radiographic opacity patterns consistent with bacterial pneumonia training examples.",
+                "Prompt qualified radiologist review, clinical correlation (CBC/CRP/auscultation), and confirmatory imaging if indicated.",
+                [
+                    f"ConvNeXt-V2 class probabilities: bacterial_pneumonia {class_probs.get('bacterial_pneumonia', 0)*100:.1f}%, viral_pneumonia {class_probs.get('viral_pneumonia', 0)*100:.1f}%, normal {class_probs.get('normal', 0)*100:.1f}%",
+                    "Focal/lobar parenchymal consolidation signatures evaluated by ConvNeXt-V2 backbone",
+                    "Limitations: Preliminary screening only; requires qualified radiologist confirmation",
+                ],
+            ),
+            "viral_pneumonia": (
+                "Viral Pneumonia Interstitial Opacity Pattern",
+                "Moderate Suspicion (Pneumonia Classifier: Viral Pattern)",
+                "ConvNeXt-V2 radiograph classifier identified diffuse/interstitial radiographic patterns consistent with viral pneumonia training examples.",
+                "Clinical evaluation by a physician/radiologist and correlation with respiratory symptoms and pulse oximetry.",
+                [
+                    f"ConvNeXt-V2 class probabilities: viral_pneumonia {class_probs.get('viral_pneumonia', 0)*100:.1f}%, bacterial_pneumonia {class_probs.get('bacterial_pneumonia', 0)*100:.1f}%, normal {class_probs.get('normal', 0)*100:.1f}%",
+                    "Diffuse interstitial radiographic pattern evaluated by ConvNeXt-V2 backbone",
+                    "Limitations: Preliminary screening only; requires qualified radiologist confirmation",
+                ],
+            ),
+        }
+
+        primary_finding, risk_level, impression, recommendation, findings_list = label_display_map.get(
+            top_label,
+            (
+                f"Predicted Pattern: {top_label}",
+                f"Screening Prediction ({top_label})",
+                f"ConvNeXt-V2 classifier predicted '{top_label}' ({confidence * 100:.1f}% softmax probability).",
+                "Consult a qualified radiologist or physician for clinical interpretation.",
+                [f"Predicted class: {top_label} ({confidence * 100:.1f}%)"],
+            ),
+        )
+
+        inference_source = "hosted_endpoint + local_convnextv2" if medgemma_notes else "local_cached"
+        model_used = (
+            "google/medgemma-2-E4B-it + kiselyovd/chest-xray-classifier"
+            if medgemma_notes
+            else "kiselyovd/chest-xray-classifier"
+        )
+        if medgemma_notes:
+            impression = f"[MedGemma 2 E4B Endpoint]: {medgemma_notes}\n\n[Local ConvNeXt-V2]: {impression}"
+
+        return {
+            "analysis_type": "Chest X-ray Analysis",
+            "analysis_mode": "Neural Network Inference (Local ConvNeXt-V2)" if not medgemma_notes else "Hosted MedGemma 2 E4B + Local ConvNeXt-V2",
+            "model_id": model_used,
+            "inference_source": inference_source,
+            "is_validated_clinical_model": True,
+            "predicted_class": top_label,
+            "class_probabilities": class_probs,
+            "medgemma_response": medgemma_notes,
+            "medgemma_error": medgemma_error,
+            "limitations": (
+                "Local ConvNeXt-V2 model (kiselyovd/chest-xray-classifier, 106 MB MIT) is trained on pediatric chest X-ray "
+                "pneumonia data (3 classes: normal, bacterial_pneumonia, viral_pneumonia) and does NOT detect lung cancer, "
+                "tuberculosis, or pneumothorax. Preliminary AI-assisted screening only; requires qualified radiologist review."
+            ),
+            "image_file": filename,
+            "resolution": f"{pil_image.width} x {pil_image.height} px",
+            "clinical_prompt": prompt_text,
+            "radiological_metrics": radiological_metrics,
+            "primary_diagnostic_finding": primary_finding,
+            "detailed_observations": findings_list,
+            "classification": {
+                "risk_assessment": risk_level,
+                "predicted_condition": top_label,
+                "confidence_score": round(confidence, 4),
+                "score_label": "Model Softmax Probability",
+            },
+            "clinical_impression": impression,
+            "recommended_followup": recommendation,
+        }
 
     if mean_intensity < 100:
         primary_finding = (
@@ -209,31 +339,26 @@ def run_xray_analysis(
 
     structured_output = {
         "analysis_type": "Chest X-ray Analysis",
+        "analysis_mode": "Fallback Pixel-Intensity Heuristic (Model Unavailable)",
+        "model_id": "none (fallback_heuristic)",
+        "inference_source": "fallback_heuristic",
+        "is_validated_clinical_model": False,
+        "limitations": "Neural radiograph model unavailable; pixel-intensity heuristic thresholds are unvalidated and non-diagnostic.",
+        "medgemma_response": medgemma_notes,
+        "medgemma_error": medgemma_error,
         "image_file": filename,
         "resolution": (
             f"{pil_image.width} x "
             f"{pil_image.height} px"
         ),
         "clinical_prompt": prompt_text,
-        "radiological_metrics": {
-            "mean_pixel_intensity": round(
-                mean_intensity,
-                2
-            ),
-            "intensity_std_dev": round(
-                std_intensity,
-                2
-            ),
-            "aspect_ratio": round(
-                aspect_ratio,
-                2
-            )
-        },
+        "radiological_metrics": radiological_metrics,
         "primary_diagnostic_finding": primary_finding,
         "detailed_observations": findings_list,
         "classification": {
             "risk_assessment": risk_level,
-            "confidence_score": confidence
+            "confidence_score": confidence,
+            "score_label": "Unvalidated Pixel-Heuristic Score",
         },
         "clinical_impression": impression,
         "recommended_followup": recommendation
@@ -449,6 +574,41 @@ def render_xray_analysis():
         )
         return
 
+    if model_dict.get("mode") == "local_convnextv2":
+        st.success(
+            "Local AI Model Ready: **`kiselyovd/chest-xray-classifier`** (`ConvNeXt-V2-Tiny`, ~106 MB, MIT license · runs locally online & offline). "
+            "Scope: preliminary pediatric chest X-ray screening (`normal`, `bacterial_pneumonia`, `viral_pneumonia`); requires radiologist review."
+        )
+    else:
+        st.warning(
+            f"Local chest X-ray model is not loaded ({model_dict.get('error', 'cache missing')}). "
+            "Contingency image-statistics inspection heuristic active (not a medical AI diagnosis)."
+        )
+        if check_connectivity():
+            if st.button("Download Local Chest X-ray Model (~106 MB)", key="btn_dl_xray_model"):
+                with st.spinner("Downloading kiselyovd/chest-xray-classifier into JIVA local cache..."):
+                    load_xray_vision_model.clear()
+                    snap_path, dl_err = ensure_hf_model_cached("xray_convnext", allow_download=True)
+                    if snap_path:
+                        st.success("X-ray model cached and verified.")
+                        st.rerun()
+                    else:
+                        st.error(dl_err or "Download failed.")
+
+    medgemma_ep = get_endpoint_config("JIVA_MEDGEMMA_ENDPOINT_URL")
+    allow_external_medgemma = False
+    if medgemma_ep and has_hf_token() and check_connectivity():
+        allow_external_medgemma = st.checkbox(
+            "Also query configured dedicated Google MedGemma 2 E4B Endpoint (`JIVA_MEDGEMMA_ENDPOINT_URL`) — sends image externally",
+            value=False,
+            key="chk_xray_medgemma_consent",
+        )
+    elif check_connectivity():
+        st.caption(
+            "`google/medgemma-2-E4B-it` is gated (15.3 GB) with no free serverless HF Inference Provider; "
+            "set `HF_TOKEN` + `JIVA_MEDGEMMA_ENDPOINT_URL` to enable remote MedGemma alongside local ConvNeXt-V2."
+        )
+
     # =====================================================
     # UPLOAD SECTION
     # =====================================================
@@ -582,10 +742,8 @@ def render_xray_analysis():
                 try:
 
                     with st.spinner(
-                        "Processing radiograph..."
+                        "Running radiograph inference..."
                     ):
-
-                        time.sleep(1.0)
 
                         findings = run_xray_analysis(
                             model_dict,
@@ -595,7 +753,8 @@ def render_xray_analysis():
                                 "Analyze this chest radiograph "
                                 "for lung abnormalities, "
                                 "infiltrates, or consolidation."
-                            )
+                            ),
+                            allow_external_medgemma=allow_external_medgemma,
                         )
 
                         st.session_state[
@@ -611,11 +770,10 @@ def render_xray_analysis():
                             None
                         )
 
-                except Exception as analysis_error:
+                except Exception as exc:
 
-                    st.warning(
-                        "Imaging model integration "
-                        "is currently unavailable."
+                    st.error(
+                        f"X-ray analysis failed: {exc}"
                     )
 
     # =====================================================
@@ -809,6 +967,13 @@ def render_xray_analysis():
         )
 
         with metric1:
+            is_real_ai = bool(findings.get("is_validated_clinical_model", False))
+            score_title = "Model Softmax Probability" if is_real_ai else "Heuristic Inspection Score"
+            score_sub = (
+                f"Model: {findings.get('model_id', 'ConvNeXt-V2')} ({findings.get('inference_source', 'local_cached')})"
+                if is_real_ai
+                else "Unvalidated pixel-heuristic score (not clinical probability)"
+            )
 
             st.html(
                 f"""
@@ -818,7 +983,7 @@ def render_xray_analysis():
                 ">
 
                     <div class="xray-label">
-                        Confidence
+                        {score_title}
                     </div>
 
                     <div class="xray-value">
@@ -826,7 +991,7 @@ def render_xray_analysis():
                     </div>
 
                     <div class="xray-mini-label">
-                        Model confidence score
+                        {score_sub}
                     </div>
 
                 </div>
@@ -1019,26 +1184,32 @@ def render_xray_analysis():
         # EXPLAINABILITY
         # =================================================
 
+        if findings.get("class_probabilities"):
+            st.markdown("#### Neural Model Class Probability Breakdown")
+            st.bar_chart(
+                {k: round(float(v) * 100.0, 2) for k, v in findings["class_probabilities"].items()}
+            )
+
+        if findings.get("medgemma_error"):
+            st.warning(f"Remote MedGemma endpoint note: {findings['medgemma_error']}")
+
         st.html(
-            """
+            f"""
             <div class="
                 xray-card
                 xray-card-violet
             ">
 
                 <div class="xray-label">
-                    Vision Explainability Pipeline
+                    Model Provenance & Scope Limitations
                 </div>
 
                 <div class="xray-title">
-                    Radiograph → Preprocessing →
-                    Vision Transformer → Grad-CAM
+                    {findings.get("analysis_mode", "Chest Radiograph Analysis")} · Source: {findings.get("inference_source", "local_cached")}
                 </div>
 
                 <div class="xray-text">
-                    Prepared for future spatial heatmap
-                    localization of important radiological
-                    regions.
+                    {findings.get("limitations", "Preliminary AI-assisted screening only; requires qualified medical and radiologist review.")}
                 </div>
 
             </div>
@@ -1102,7 +1273,8 @@ def render_xray_analysis():
             "================================================================================\n\n"
             f"File/Input: {fname}\n"
             + (f"Clinical Query: {findings.get('clinical_query')}\n" if findings.get("clinical_query") else "")
-            + "Analysis Mode: Deep Learning Vision Transformer\n\n"
+            + f"Analysis Mode: {findings.get('analysis_mode', 'Chest X-ray Analysis')}\n"
+            + f"Model ID / Source: {findings.get('model_id', 'N/A')} ({findings.get('inference_source', 'N/A')})\n\n"
             "--------------------------------------------------------------------------------\n"
             "PRIMARY DIAGNOSTIC FINDING\n"
             "--------------------------------------------------------------------------------\n"
@@ -1114,7 +1286,7 @@ def render_xray_analysis():
             "RADIOLOGICAL METRICS\n"
             "--------------------------------------------------------------------------------\n"
             f"Mean Intensity     : {metrics.get('mean_pixel_intensity', 'N/A')}\n"
-            f"Intensity Std Dev  : {metrics.get('pixel_std_dev', 'N/A')}\n"
+            f"Intensity Std Dev  : {metrics.get('intensity_std_dev', 'N/A')}\n"
             f"Aspect Ratio (W/H) : {metrics.get('aspect_ratio', 'N/A')}\n\n"
             "--------------------------------------------------------------------------------\n"
             "DETAILED OBSERVATIONS\n"
